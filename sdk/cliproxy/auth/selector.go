@@ -362,6 +362,11 @@ func (e *modelCooldownError) Headers() http.Header {
 	return headers
 }
 
+// AuthPriority returns the credential's routing priority; larger values are selected first.
+func AuthPriority(auth *Auth) int {
+	return authPriority(auth)
+}
+
 func authPriority(auth *Auth) int {
 	if auth == nil || auth.Attributes == nil {
 		return 0
@@ -912,10 +917,27 @@ func availabilityBlock(unavailable, quotaExceeded bool, nextRetryAfter, nextReco
 // mappings with automatic failover when the bound auth becomes unavailable.
 type SessionAffinitySelector struct {
 	fallback          Selector
+	ttl               time.Duration
 	cache             *SessionCache
 	matcher           *cliproxysession.MerklePrefixMatcher
 	subagentAffinity  bool
 	rebindOnQuotaOnly bool
+}
+
+// Fallback returns the selector that places sessions without a usable binding.
+func (s *SessionAffinitySelector) Fallback() Selector {
+	if s == nil {
+		return nil
+	}
+	return s.fallback
+}
+
+// TTL returns how long an idle session keeps its credential binding.
+func (s *SessionAffinitySelector) TTL() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.ttl
 }
 
 const (
@@ -1072,6 +1094,7 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	rebindOnQuotaOnly := normalizeSessionAffinityRebindOn(cfg.RebindOn) == SessionAffinityRebindOnQuota
 	return &SessionAffinitySelector{
 		fallback:          cfg.Fallback,
+		ttl:               cfg.TTL,
 		cache:             NewSessionCache(cfg.TTL),
 		matcher:           cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
 		subagentAffinity:  subagentAffinity,

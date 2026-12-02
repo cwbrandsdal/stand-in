@@ -236,12 +236,14 @@ func buildRequestRow(ctx context.Context, record coreusage.Record, account strin
 		InputTokens:      breakdown.Input.UncachedTokens,
 		CacheReadTokens:  breakdown.Input.CacheReadTokens,
 		CacheWriteTokens: breakdown.Input.CacheWriteTokens,
-		OutputTokens:     breakdown.Output.TotalTokens,
-		ReasoningTokens:  breakdown.Output.ReasoningTokens,
-		TotalTokens:      total,
-		ReasoningEffort:  reasoningEffort,
-		ServiceTier:      serviceTier,
-		ErrorClass:       errorClass,
+		CacheWrite1hTokens: min(breakdown.Input.CacheWriteTokens,
+			int64Value(detail.CacheCreation1hTokens)+int64Value(detail.CacheCreation12hTokens)),
+		OutputTokens:    breakdown.Output.TotalTokens,
+		ReasoningTokens: breakdown.Output.ReasoningTokens,
+		TotalTokens:     total,
+		ReasoningEffort: reasoningEffort,
+		ServiceTier:     serviceTier,
+		ErrorClass:      errorClass,
 	}
 	if row.InputTokens+row.CacheReadTokens+row.CacheWriteTokens+row.OutputTokens > 0 {
 		if cost, ok := requestCost(row); ok {
@@ -272,6 +274,9 @@ func clientKind(userAgent string) string {
 	switch {
 	case lower == "":
 		return "unknown"
+	case strings.Contains(lower, "(external, t3-code"):
+		// T3 Code runs Claude Code under its own entrypoint; its cache settings differ from the terminal CLI's.
+		return "t3"
 	case strings.Contains(lower, "claude-cli"), strings.Contains(lower, "claude-code"), strings.Contains(lower, "claude_code"):
 		return "claude-code"
 	case strings.Contains(lower, "codex"):
@@ -289,6 +294,13 @@ func clientKind(userAgent string) string {
 		name = name[:32]
 	}
 	return name
+}
+
+func int64Value(value *int64) int64 {
+	if value == nil || *value < 0 {
+		return 0
+	}
+	return *value
 }
 
 func firstNonEmpty(values ...string) string {

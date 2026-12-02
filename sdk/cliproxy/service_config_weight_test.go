@@ -21,6 +21,24 @@ func TestWeightedRoundRobinRoutingSelector(t *testing.T) {
 	}
 }
 
+func TestResetAwareRoutingSelector(t *testing.T) {
+	for _, name := range []string{"reset-aware", "soonest-reset", "Soonest-Reset-First"} {
+		state := normalizedRoutingRuntimeState(&internalconfig.Config{
+			Routing: internalconfig.RoutingConfig{Strategy: name, SessionAffinity: true},
+		})
+		if state.strategy != "reset-aware" {
+			t.Fatalf("%s: strategy = %q, want reset-aware", name, state.strategy)
+		}
+		affinity, ok := newRoutingSelector(state).(*coreauth.SessionAffinitySelector)
+		if !ok {
+			t.Fatalf("%s: selector type = %T, want *auth.SessionAffinitySelector", name, newRoutingSelector(state))
+		}
+		if _, okFallback := affinity.Fallback().(*coreauth.ResetAwareSelector); !okFallback {
+			t.Fatalf("%s: fallback type = %T, want *auth.ResetAwareSelector", name, affinity.Fallback())
+		}
+	}
+}
+
 func TestServiceRejectsInvalidCredentialWeightConfigCommit(t *testing.T) {
 	originalCfg := &internalconfig.Config{}
 	service := &Service{cfg: originalCfg}

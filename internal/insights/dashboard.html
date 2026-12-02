@@ -157,6 +157,17 @@ tr:hover td { background: var(--wash); }
 .meter .track { height: 6px; border-radius: 3px; background: var(--grid); margin: 5px 0 4px; overflow: hidden; }
 .meter .fill { height: 100%; border-radius: 3px; }
 .meter .when { font-size: 12px; color: var(--muted); }
+.routing-line { color: var(--ink-2); font-size: 13px; margin-top: 6px; }
+.quota-stats { margin: 14px 0 4px; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 7px; vertical-align: 0; }
+.chips { margin: 3px 0; }
+.chips .chip:first-child { margin-left: 0; }
+.chip.next { border-color: var(--good); color: var(--good-text); }
+.meter.absent .row { color: var(--muted); }
+.expiring { color: var(--serious); font-size: 12px; }
+.acct-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+#routingCard .seg button:disabled { cursor: default; }
+#routingCard .seg button:disabled[aria-pressed="false"] { opacity: 0.55; }
 .bar-cell { min-width: 120px; }
 .bar-cell .bar { height: 6px; border-radius: 0 3px 3px 0; background: var(--series-1); }
 .tooltip {
@@ -303,7 +314,8 @@ textarea.sql {
       <div id="alerts"></div>
     </div>
 
-    <h2>Quota pools</h2>
+    <h2>Quota and routing</h2>
+    <div class="card" id="routingCard"></div>
     <div id="pools"></div>
 
     <h2>Usage</h2>
@@ -341,6 +353,15 @@ textarea.sql {
       <div class="sub">Requests by weekday and hour, local time</div>
       <div class="chart" id="heatmap"></div>
       <details class="table-view"><summary>Table view</summary><div class="table-wrap" id="heatTable"></div></details>
+    </div>
+
+    <h2>Prompt cache</h2>
+    <div class="tiles" id="cacheTiles"></div>
+    <div class="card">
+      <h3>Cache lifetime by machine and tool</h3>
+      <div class="sub" id="cacheSub"></div>
+      <div class="table-wrap" id="cacheTable"></div>
+      <div class="note">Claude keeps a cached prompt for 5 minutes, or 1 hour when the request asks for it, and every cache hit restarts the timer. After a longer pause the next turn writes the whole conversation to the cache again, at a higher price than reading it. Claude Code asks for 1 hour only when it is signed in to a Claude subscription itself. Through the hub it signs in with a hub key, so it asks for 5 minutes unless <span class="mono">promptCacheTtl</span> is <span class="mono">"1h"</span> in its settings (or <span class="mono">CLAUDE_CODE_PROMPT_CACHE_TTL=1h</span>, Claude Code 2.1.242 or later). Subagents, compaction and other background requests use 5 minutes unless <span class="mono">subagentPromptCacheTtl</span> is set. A thread that moves to another account starts a new cache there. Codex caching is handled by OpenAI and reports no lifetime.</div>
     </div>
 
     <h2>Accounts</h2>
@@ -866,6 +887,7 @@ textarea.sql {
   }
   // Windows an account no longer reports, such as Claude's 5-hour window on verified Ultra accounts.
   function retiredKeys(a) { return new Set((a.retired_windows || []).map((w) => w.key)); }
+  // The windows an account has now. Stored history fills in after a hub restart, until the account's next response.
   function accountWindowKeys(a) {
     const retired = retiredKeys(a);
     const keys = new Set((a.windows || []).map((w) => w.key));
@@ -875,14 +897,27 @@ textarea.sql {
   function hasShortWindows() {
     return data.quota.accounts.some((a) => !a.disabled && a.present && [...accountWindowKeys(a)].some((k) => windowMatches(k, "5h")));
   }
-  // The window the pools show: the chosen one, or weekly when no active account reports a 5-hour window.
+  // The window the charts show: the chosen one, or weekly when no active account reports a 5-hour window.
   function quotaWindow() { return prefs.window === "5h" && !hasShortWindows() ? "7d" : prefs.window; }
 
-  // members of a provider pool for one window key; each has sorted samples [{t, used, resets}].
+  function routingStrategy() { return (data.routing && data.routing.strategy) || "round-robin"; }
+  function routingFor(provider) {
+    return ((data.routing && data.routing.providers) || []).find((p) => p.provider === provider) || { order: [] };
+  }
+  function routeEntry(provider, authId) { return routingFor(provider).order.find((e) => e.auth_id === authId) || null; }
+  // Each account keeps one color on every chart, assigned in a stable order.
+  function accountColors(accounts) {
+    const colors = new Map();
+    accounts.map((a) => a.auth_id).sort().forEach((id, i) => colors.set(id, slotColor((i % 8) + 1)));
+    return colors;
+  }
+  function acctName(a) { return maskEmail(a.label || a.auth_id); }
+
+  // Accounts of a provider that report one window key; each has sorted samples [{t, used, resets}].
   function poolMembers(provider, windowKey) {
     const out = [];
     for (const a of data.quota.accounts) {
-      if (a.provider !== provider || a.disabled || !a.present || retiredKeys(a).has(windowKey)) continue;
+      if (a.provider !== provider || a.disabled || !a.present || !accountWindowKeys(a).has(windowKey)) continue;
       const live = (a.windows || []).find((w) => w.key === windowKey);
       const hist = ((data.quota.history[a.auth_id] || {})[windowKey] || []).map((p) => ({ t: p[0], used: p[1], resets: p[2] }));
       if (live && live.observed_at && (!hist.length || live.observed_at > hist[hist.length - 1].t)) {
@@ -901,17 +936,17 @@ textarea.sql {
     if (cur.t <= t && cur.resets > 0 && t >= cur.resets) rem = 100;
     return Math.max(0, Math.min(100, rem));
   }
-  function recordedSeries(members, from, now) {
-    if (!members.length) return [];
-    const start = Math.max(from, Math.min(...members.map((m) => m.samples[0].t)));
+  // One account's recorded remaining share, with a step at every reset inside [from, now].
+  function memberSeries(m, from, now) {
+    const start = Math.max(from, m.samples[0].t);
     const times = new Set([start, now]);
-    for (const m of members) for (const p of m.samples) {
+    for (const p of m.samples) {
       if (p.t >= start && p.t <= now) times.add(p.t);
       if (p.resets > start && p.resets <= now) { times.add(p.resets - 1); times.add(p.resets); }
     }
-    return [...times].sort((a, b) => a - b).map((t) => [t, members.reduce((s, m) => s + remainingAt(m, t), 0)]);
+    return [...times].sort((a, b) => a - b).map((t) => [t, remainingAt(m, t)]);
   }
-  // Burn in pool percentage points per hour over the lookback window.
+  // Burn in percentage points per hour over the lookback window, summed over the members.
   function burnRate(members, now, lookbackMs) {
     let total = 0, earliest = now;
     for (const m of members) {
@@ -930,71 +965,161 @@ textarea.sql {
     if (rolled) return Math.max(0, b.used);
     return Math.max(0, b.used - a.used);
   }
+  // Drain per account and bucket, in percentage points of that account's window per hour.
   function drainBuckets(members, from, now, bucketMs) {
     const n = Math.max(1, Math.ceil((now - from) / bucketMs));
-    const sums = new Array(n).fill(0);
+    const buckets = Array.from({ length: n }, (_, i) => ({ t: from + i * bucketMs, values: {} }));
     for (const m of members) {
-      const s = m.samples;
+      const s = m.samples, id = m.account.auth_id;
       for (let i = 1; i < s.length; i++) {
         if (s[i].t < from || s[i].t > now) continue;
-        sums[Math.min(n - 1, Math.floor((s[i].t - from) / bucketMs))] += usageDelta(s[i - 1], s[i]);
+        const b = buckets[Math.min(n - 1, Math.floor((s[i].t - from) / bucketMs))];
+        b.values[id] = (b.values[id] || 0) + usageDelta(s[i - 1], s[i]) / (bucketMs / HOUR);
       }
     }
-    return sums.map((v, i) => ({ t: from + i * bucketMs, values: { drain: v / (bucketMs / HOUR) } }));
+    return buckets;
   }
-  // Projects the pool forward: burn spreads evenly over accounts with quota left; each account refills at its reset.
-  function simulate(members, now, burnPerHour) {
+  // Projects every account forward at the measured burn. Soonest-reset routing sends the burn to the account the hub
+  // picks for new threads (higher priority first, then the soonest weekly reset) and spills to the next one when it
+  // runs dry; fill-first goes by priority and ID; other strategies spread it evenly. Each account refills at its reset.
+  function simulate(provider, members, now, burnPerHour) {
+    const strategy = routingStrategy();
+    const ordered = strategy === "reset-aware" || strategy === "fill-first";
     const accts = members.map((m) => {
       let resets = 0;
       const last = m.samples[m.samples.length - 1];
       if (last.resets > 0) { resets = last.resets; while (resets <= now) resets += m.windowMs; }
-      return { m, rem: remainingAt(m, now), resets, emptyAt: 0 };
+      const entry = routeEntry(provider, m.account.auth_id) || {};
+      const rem = remainingAt(m, now);
+      return { m, rem, resets, emptyAt: 0, priority: entry.priority || 0, deadline: entry.deadline || 0, points: [[now, rem]], unused: null };
     });
-    const points = [[now, accts.reduce((s, a) => s + a.rem, 0)]];
+    // Weekly deadlines recur, so a passed one moves on by a week.
+    const deadlineAt = (a, t) => { if (!a.deadline) return Infinity; let d = a.deadline; while (d <= t) d += 7 * DAY; return d; };
+    const order = (t) => (p, q) => (q.priority - p.priority) ||
+      (strategy === "reset-aware" ? (deadlineAt(p, t) - deadlineAt(q, t)) || (q.rem - p.rem) : 0) ||
+      (p.m.account.auth_id < q.m.account.auth_id ? -1 : 1);
     const resets = [];
     let firstEmpty = null, poolEmpty = 0;
     for (const a of accts) if (a.rem <= 0.01 && !firstEmpty) firstEmpty = { a, t: now };
     for (let t = now + SIM_STEP; t <= now + SIM_HORIZON; t += SIM_STEP) {
-      const due = [];
       for (const a of accts) {
-        while (a.resets > 0 && a.resets <= t) { due.push({ a, t: a.resets }); a.resets += a.m.windowMs; }
-      }
-      due.sort((p, q) => p.t - q.t);
-      for (const d of due) {
-        const before = accts.reduce((s, x) => s + x.rem, 0);
-        const gain = 100 - d.a.rem;
-        d.a.rem = 100;
-        d.a.emptyAt = 0;
-        if (gain > 0.5) {
-          points.push([d.t, before], [d.t, before + gain]);
-          resets.push({ t: d.t, gain, v: before + gain, a: d.a });
+        while (a.resets > 0 && a.resets <= t) {
+          if (a.unused == null) a.unused = { t: a.resets, v: a.rem };
+          const gain = 100 - a.rem;
+          a.points.push([a.resets, a.rem], [a.resets, 100]);
+          if (gain > 0.5) resets.push({ t: a.resets, gain, a });
+          a.rem = 100;
+          a.emptyAt = 0;
+          a.resets += a.m.windowMs;
         }
       }
-      const active = accts.filter((a) => a.rem > 0.01);
-      if (active.length) {
-        let need = (burnPerHour * SIM_STEP) / HOUR;
-        // Distribute evenly, spilling what an exhausted account cannot absorb onto the others.
-        let pool = active.slice();
+      let need = (burnPerHour * SIM_STEP) / HOUR;
+      const drain = (a, take) => {
+        a.rem -= take;
+        need -= take;
+        if (a.rem <= 0.01 && !a.emptyAt) { a.emptyAt = t; if (!firstEmpty) firstEmpty = { a, t }; }
+      };
+      let pool = accts.filter((a) => a.rem > 0.01);
+      if (ordered) {
+        pool.sort(order(t));
+        for (const a of pool) { if (need <= 1e-9) break; drain(a, Math.min(a.rem, need)); }
+      } else {
+        // Spread evenly, spilling what an exhausted account cannot absorb onto the others.
         while (need > 1e-9 && pool.length) {
           const share = need / pool.length;
-          const next = [];
-          for (const a of pool) {
-            const take = Math.min(a.rem, share);
-            a.rem -= take; need -= take;
-            if (a.rem > 0.01) next.push(a);
-            else if (!a.emptyAt) { a.emptyAt = t; if (!firstEmpty) firstEmpty = { a, t }; }
-          }
-          pool = next;
+          for (const a of pool) drain(a, Math.min(a.rem, share));
+          pool = pool.filter((a) => a.rem > 0.01);
         }
       }
-      const total = accts.reduce((s, a) => s + a.rem, 0);
-      if (!poolEmpty && total <= 0.5) poolEmpty = t;
-      points.push([t, total]);
+      for (const a of accts) a.points.push([t, a.rem]);
+      if (!poolEmpty && accts.every((a) => a.rem <= 0.5)) poolEmpty = t;
     }
-    return { points, resets, firstEmpty, poolEmpty };
+    resets.sort((p, q) => p.t - q.t);
+    return { accts, resets, firstEmpty, poolEmpty };
   }
 
-  // ---------- render: quota pools ----------
+  // ---------- render: routing ----------
+  const STRATEGIES = [
+    { value: "reset-aware", label: "Soonest reset first", text: "Each new thread goes to the account whose weekly quota resets soonest, so quota that would expire unused is spent first. An account drops to the back when it is nearly empty, and one that hits a limit cools down until its reset." },
+    { value: "round-robin", label: "Round robin", text: "New threads alternate between the available accounts, so they all drain at about the same pace and tend to run out together." },
+    { value: "fill-first", label: "Fill first", text: "New threads go to one account, the highest priority and then the first by ID, until it runs out." },
+  ];
+  function renderRouting() {
+    const host = $("routingCard");
+    host.textContent = "";
+    if (!data.routing) {
+      host.append(el("div", { class: "empty", text: "This hub does not report routing yet." }));
+      return;
+    }
+    const r = data.routing;
+    const current = r.strategy || "round-robin";
+    const known = STRATEGIES.find((s) => s.value === current);
+    const manage = canManage();
+    const seg = el("div", { class: "seg", role: "group", "aria-label": "Routing strategy" });
+    for (const s of STRATEGIES) {
+      const b = el("button", { type: "button", text: s.label, "aria-pressed": String(s.value === current) });
+      if (!manage) b.disabled = true;
+      b.addEventListener("click", () => setStrategy(s.value, b));
+      seg.append(b);
+    }
+    host.append(el("div", { class: "card-head" }, [el("h3", { text: "Routing" }), seg]));
+    host.append(el("div", { class: "sub", text: known ? known.text : "A custom routing strategy (" + current + ") places new threads." }));
+    host.append(el("div", { class: "note", text: r.session_affinity
+      ? "A thread stays on its account while it keeps working, so its prompt cache stays valid. After " + dur(r.affinity_ttl_ms) +
+        " idle, or when its account hits a limit or fails to sign in, it is placed again. Only new and idle threads follow this order."
+      : "Session affinity is off: every request is placed again, so a thread that changes account writes its prompt cache again." }));
+    host.append(el("div", { class: "row-actions" }, [el("span", { class: "sub", id: "routingStatus", role: "status",
+      text: manage ? "" : "Sign in with the management key to change routing or pause an account." })]));
+  }
+  async function setStrategy(value, button) {
+    if (!data.routing || value === data.routing.strategy) return;
+    const status = $("routingStatus");
+    button.disabled = true;
+    status.textContent = "Saving…";
+    try {
+      await mgmtSend("PUT", "config/routing/strategy", value);
+      status.textContent = "Saved. New threads follow it in a moment.";
+      setTimeout(load, 1500);
+    } catch (err) {
+      status.textContent = err.message;
+      button.disabled = false;
+    }
+  }
+  // One sentence on where new threads go now and why.
+  function routingLine(provider, accounts, now) {
+    const r = routingFor(provider);
+    const strategy = routingStrategy();
+    const byId = new Map(accounts.map((a) => [a.auth_id, a]));
+    const nameOf = (id) => (byId.has(id) ? acctName(byId.get(id)) : id);
+    const next = r.next ? r.order.find((e) => e.auth_id === r.next) : null;
+    const parts = [];
+    if (strategy === "reset-aware") {
+      if (!next) parts.push("No account can take new threads right now.");
+      else {
+        let why;
+        if (next.priority > 0 && r.order.some((e) => e.auth_id !== next.auth_id && e.priority < next.priority && e.tier !== "disabled")) why = "it is set to be used first";
+        else if (next.tier === "active") why = "its " + windowLabel(provider, next.deadline_window).toLowerCase() + " quota resets first (" + when(next.deadline) + ", " + pct(next.remaining_pct) + " left)";
+        else if (next.tier === "unobserved") why = "it has not reported its quota since the hub started, and its first answer places it by its reset";
+        else if (next.tier === "unknown") why = "it reports no quota and no other account has quota left";
+        else why = "every account is nearly empty and it refills first";
+        parts.push("New threads go to " + nameOf(next.auth_id) + ": " + why + ".");
+      }
+    } else if (strategy === "fill-first") {
+      parts.push(next ? "New threads go to " + nameOf(next.auth_id) + " until it runs out." : "No account can take new threads right now.");
+    } else if (strategy === "round-robin" || strategy === "weighted-round-robin") {
+      parts.push("New threads alternate between the available accounts" + (strategy === "weighted-round-robin" ? ", by weight" : "") + ".");
+    } else {
+      parts.push("A custom strategy places new threads.");
+    }
+    for (const e of r.order) {
+      if (e.tier === "cooling" && e.blocked_until > now) parts.push(nameOf(e.auth_id) + " is cooling down until " + when(e.blocked_until) + ".");
+      if (e.tier === "disabled") parts.push(nameOf(e.auth_id) + " is paused.");
+      if (e.tier === "nearly_empty") parts.push(nameOf(e.auth_id) + " is nearly empty" + (e.limiting_resets_at ? " until " + when(e.limiting_resets_at) : "") + ".");
+    }
+    return el("div", { class: "routing-line", text: parts.join(" ") });
+  }
+
+  // ---------- render: quota ----------
   function renderPools() {
     const host = $("pools");
     host.textContent = "";
@@ -1015,51 +1140,52 @@ textarea.sql {
   }
 
   function poolCard(provider, from, now, span) {
-    const color = providerColor(provider);
     const accounts = data.quota.accounts.filter((a) => a.provider === provider);
+    const colors = accountColors(accounts);
+    const active = accounts.filter((a) => a.present && !a.disabled);
     const keys = new Set();
-    for (const a of accounts) for (const k of accountWindowKeys(a)) keys.add(k);
+    for (const a of (active.length ? active : accounts)) for (const k of accountWindowKeys(a)) keys.add(k);
     const wanted = quotaWindow();
     const windowKey = [...keys].find((k) => !k.includes(":") && windowMatches(k, wanted)) || [...keys].find((k) => windowMatches(k, wanted));
     const card = el("div", { class: "card" });
-    const active = accounts.filter((a) => !a.disabled);
     card.append(el("div", { class: "card-head" }, [
-      el("div", { class: "name" }, [dot(color), el("h3", { text: providerName(provider) }),
+      el("div", { class: "name" }, [dot(providerColor(provider)), el("h3", { text: providerName(provider) }),
         el("span", { class: "sub", text: active.length + (active.length === 1 ? " account" : " accounts") })]),
-      el("span", { class: "sub", text: windowKey ? windowLabel(provider, windowKey) + " window" : "" }),
+      el("span", { class: "sub", text: windowKey ? windowLabel(provider, windowKey) + " limits" : "" }),
     ]));
-    if (!windowKey) {
-      card.append(el("div", { class: "empty", text: "No " + (wanted === "5h" ? "5-hour" : "weekly") + " quota observed yet for " + providerName(provider) + "." }));
-      card.append(accountList(provider, accounts, keys, now));
-      return { card, draw: () => {} };
-    }
-    const members = poolMembers(provider, windowKey);
+    card.append(routingLine(provider, accounts, now));
+    const members = windowKey ? poolMembers(provider, windowKey) : [];
     if (!members.length) {
-      card.append(el("div", { class: "empty", text: "No active " + providerName(provider) + " account has reported this window yet." }));
-      card.append(accountList(provider, accounts, keys, now));
+      card.append(el("div", { class: "empty", text: windowKey ? "No active " + providerName(provider) + " account has reported this window yet."
+        : "No " + (wanted === "5h" ? "5-hour" : "weekly") + " quota observed yet for " + providerName(provider) + "." }));
+      card.append(accountList(provider, accounts, keys, now, colors, null));
       return { card, draw: () => {} };
     }
-    const capacity = members.length * 100;
-    const remaining = members.reduce((s, m) => s + remainingAt(m, now), 0);
     const measuredBurn = burnRate(members, now, Number(prefs.burn) * HOUR);
-    const burn = measuredBurn * Number(prefs.future);
-    const sim = simulate(members, now, burn);
+    const sim = simulate(provider, members, now, measuredBurn * Number(prefs.future));
+    const simByAccount = new Map(sim.accts.map((a) => [a.m.account.auth_id, a]));
+    const usable = active.filter((a) => !(a.next_retry_at > now) && !a.unavailable);
     const nextReset = sim.resets[0];
-    card.append(el("div", { class: "hero-row" }, [
-      el("div", { class: "hero" }, [document.createTextNode(pct(remaining)), el("small", { text: "left of " + pct(capacity) })]),
-      el("div", { class: "stats" }, [
-        stat("Pool empty", !sim.poolEmpty ? "Not within 14 days" : sim.poolEmpty - now <= SIM_STEP ? "Empty now" : when(sim.poolEmpty)),
-        stat("First empty", !sim.firstEmpty ? "None within 14 days" : maskEmail(sim.firstEmpty.a.m.account.label) +
-          (sim.firstEmpty.t <= now ? " is empty now" : " in " + dur(sim.firstEmpty.t - now))),
-        stat("Next reset", nextReset ? "+" + pct(nextReset.gain) + " · " + when(nextReset.t) : "Unknown"),
-        stat("Burn, last " + prefs.burn + "h", measuredBurn.toFixed(1) + "%/h" + (prefs.future !== "1" ? " · projecting ×" + prefs.future : "")),
-      ]),
+    const expiring = sim.accts.filter((a) => a.unused && a.unused.v >= 1).sort((p, q) => p.unused.t - q.unused.t);
+    card.append(el("div", { class: "stats quota-stats" }, [
+      stat("Available now", usable.length + " of " + active.length),
+      stat("Next reset", nextReset ? acctName(nextReset.a.m.account) + " · " + when(nextReset.t) + " · +" + pct(nextReset.gain) : "Unknown"),
+      stat("Left unused at reset", expiring.length ? expiring.slice(0, 2).map((a) => pct(a.unused.v) + " of " + acctName(a.m.account)).join(", ") : "None at this pace"),
+      stat("First to run out", !sim.firstEmpty ? "None within 14 days" : acctName(sim.firstEmpty.a.m.account) +
+        (sim.firstEmpty.t <= now ? " is empty now" : " in " + dur(sim.firstEmpty.t - now))),
+      stat("Burn, last " + prefs.burn + "h", measuredBurn.toFixed(1) + "%/h" + (prefs.future !== "1" ? " · projecting ×" + prefs.future : "")),
     ]));
 
     const chartHost = el("div", { class: "chart" });
     card.append(chartHost);
     const legendHost = el("div", { class: "legend" });
     card.append(legendHost);
+    const missing = active.filter((a) => !members.some((m) => m.account.auth_id === a.auth_id) && accountWindowKeys(a).size);
+    if (missing.length) {
+      card.append(el("div", { class: "note", text: missing.map(acctName).join(", ") + (missing.length === 1 ? " has" : " have") +
+        " no " + windowLabel(provider, windowKey).toLowerCase() + " limit, so " + (missing.length === 1 ? "it is" : "they are") + " not on this chart." }));
+    }
+    card.append(el("div", { class: "note", text: "Each line is one account's own window, 0–100%. Plans differ in size, so 30% of one account is not 30% of another. The dashed part projects the current burn, following the routing above." }));
     const tableHost = el("div", { class: "table-wrap" });
     const details = el("details", { class: "table-view" }, [el("summary", { text: "Table view" }), tableHost]);
     details.open = openTables.has(provider);
@@ -1070,40 +1196,49 @@ textarea.sql {
       if (prefs.view === "drain") {
         const bucketMs = span <= 2 * DAY ? HOUR : span <= 8 * DAY ? 3 * HOUR : DAY;
         const buckets = drainBuckets(members, from, now, bucketMs);
+        const keysByAccount = members.map((m) => ({ key: m.account.auth_id, label: acctName(m.account), color: colors.get(m.account.auth_id) }));
         columnChart(chartHost, {
-          buckets, bucketMs, x0: from, x1: from + buckets.length * bucketMs,
-          keys: [{ key: "drain", label: "Drain", color }],
-          yFmt: (v) => v.toFixed(v < 10 ? 1 : 0) + "%/h", aria: providerName(provider) + " quota drain rate", height: 220,
+          buckets, bucketMs, x0: from, x1: from + buckets.length * bucketMs, keys: keysByAccount,
+          yFmt: (v) => v.toFixed(v < 10 ? 1 : 0) + "%/h", aria: providerName(provider) + " quota drain rate by account", height: 220,
         });
-        legend(legendHost, [{ label: "Pool drain, % per hour (resets excluded)", color }]);
-        table(tableHost, [
-          { label: "Bucket start", get: (b) => dtFull.format(b.t) },
-          { label: "Drain %/h", num: true, get: (b) => b.values.drain.toFixed(2) },
-        ], buckets.filter((b) => b.values.drain > 0));
+        legend(legendHost, keysByAccount.map((k) => ({ label: k.label + ", % of its window per hour", color: k.color })));
+        table(tableHost, [{ label: "Bucket start", get: (b) => dtFull.format(b.t) }].concat(keysByAccount.map((k) => (
+          { label: k.label + " %/h", num: true, get: (b) => (b.values[k.key] || 0).toFixed(2) }))),
+        buckets.filter((b) => Object.keys(b.values).length));
         return;
       }
-      const recorded = recordedSeries(members, from, now);
-      const projected = sim.points.filter((p) => p[0] <= now + horizon);
-      const annotations = sim.resets.filter((r) => r.t <= now + horizon).map((r) => ({ t: r.t, v: r.v, label: "+" + pct(r.gain) }));
-      if (sim.poolEmpty && sim.poolEmpty <= now + horizon) annotations.push({ t: sim.poolEmpty, v: 0, dot: true, color, label: "Empty " + when(sim.poolEmpty), anchor: "end" });
+      const series = [], annotations = [], rows = [];
+      let x0 = from;
+      for (const m of members) {
+        const color = colors.get(m.account.auth_id);
+        const name = acctName(m.account);
+        const recorded = memberSeries(m, from, now);
+        const projected = simByAccount.get(m.account.auth_id).points.filter((p) => p[0] <= now + horizon);
+        if (recorded.length) x0 = Math.min(x0, recorded[0][0]);
+        series.push({ name, points: recorded, color }, { name: name + ", projected", points: projected, color, dashed: true });
+        const a = simByAccount.get(m.account.auth_id);
+        if (a.emptyAt && a.emptyAt <= now + horizon) annotations.push({ t: a.emptyAt, v: 0, dot: true, color, label: "Empty", anchor: "end" });
+        for (const p of thin(recorded, 120)) rows.push({ t: p[0], name, v: p[1], kind: "recorded" });
+        for (const p of thin(projected.slice(1), 60)) rows.push({ t: p[0], name, v: p[1], kind: "projected" });
+      }
+      for (const r of sim.resets) {
+        if (r.t <= now + horizon) annotations.push({ t: r.t, v: 100, dot: true, color: colors.get(r.a.m.account.auth_id), label: "+" + pct(r.gain) });
+      }
       lineChart(chartHost, {
-        x0: Math.min(from, recorded.length ? recorded[0][0] : from), x1: now + horizon, y0: 0, y1: Math.max(100, capacity), now,
-        yTicks: [0, capacity / 2, capacity], yFmt: (v) => pct(v), height: 260,
-        aria: providerName(provider) + " pooled quota remaining, recorded and projected",
-        series: [
-          { name: "Recorded", points: recorded, color, area: true },
-          { name: "Projected", points: projected, color, dashed: true },
-        ],
-        annotations,
+        x0, x1: now + horizon, y0: 0, y1: 100, now, yTicks: [0, 50, 100], yFmt: (v) => pct(v), height: 260,
+        aria: providerName(provider) + " quota remaining per account, recorded and projected", series, annotations,
       });
-      legend(legendHost, [{ label: "Recorded", color, line: true }, { label: "Projected at current burn", color, line: true, dashed: true }]);
+      legend(legendHost, members.map((m) => ({ label: acctName(m.account), color: colors.get(m.account.auth_id), line: true }))
+        .concat([{ label: "Projected", color: css("--muted"), line: true, dashed: true }]));
+      rows.sort((p, q) => p.t - q.t);
       table(tableHost, [
-        { label: "Time", get: (p) => dtFull.format(p[0]) },
-        { label: "Remaining", num: true, get: (p) => pct(p[1], 1) },
-        { label: "Kind", get: (p) => (p[0] > now ? "projected" : "recorded") },
-      ], thin(recorded, 240).concat(thin(projected.slice(1), 120)));
+        { label: "Time", get: (p) => dtFull.format(p.t) },
+        { label: "Account", get: (p) => p.name },
+        { label: "Remaining", num: true, get: (p) => pct(p.v, 1) },
+        { label: "Kind", get: (p) => p.kind },
+      ], rows);
     };
-    card.append(accountList(provider, accounts, keys, now));
+    card.append(accountList(provider, accounts, keys, now, colors, windowMatches(windowKey, "7d") ? simByAccount : null));
     return { card, draw };
   }
 
@@ -1119,25 +1254,47 @@ textarea.sql {
     return (data.quota.window_labels || {})[provider + "|" + key] || key;
   }
 
-  function accountList(provider, accounts, keys, now) {
-    const ordered = [...keys].sort((a, b) => rankKey(a) - rankKey(b) || a.localeCompare(b)).slice(0, 4);
+  // Account rows in routing order: who and why, then one meter per window the provider reports.
+  function accountList(provider, accounts, keys, now, colors, weeklySim) {
+    const columns = [...keys].sort((a, b) => rankKey(a) - rankKey(b) || a.localeCompare(b)).slice(0, 4);
     const host = el("div", { class: "accounts" });
     const usage = new Map(((data.summary && data.summary.by_account) || []).map((r) => [r.auth_id, r]));
-    for (const a of accounts) {
-      const row = el("div", { class: "acct", style: "--cols:" + Math.max(1, ordered.length) });
-      const u = usage.get(a.auth_id);
+    const r = routingFor(provider);
+    const position = new Map(r.order.map((e, i) => [e.auth_id, i]));
+    const rank = (a) => (position.has(a.auth_id) ? position.get(a.auth_id) : 999);
+    const weekly = new Map(poolMembers(provider, "7d").map((m) => [m.account.auth_id, m]));
+    for (const a of accounts.slice().sort((p, q) => rank(p) - rank(q) || String(p.label).localeCompare(String(q.label)))) {
+      const entry = routeEntry(provider, a.auth_id);
+      const row = el("div", { class: "acct", style: "--cols:" + Math.max(1, columns.length) });
       const meta = [];
+      const u = usage.get(a.auth_id);
       if (u) meta.push(fmtInt(u.requests) + " requests · " + compact(u.total_tokens) + " tokens in range");
+      if (entry && entry.active_sessions) meta.push(entry.active_sessions + (entry.active_sessions === 1 ? " thread" : " threads") + " active in the last " + dur(data.routing.affinity_ttl_ms || HOUR));
+      const wm = weekly.get(a.auth_id);
+      if (wm) {
+        const b = burnRate([wm], now, Number(prefs.burn) * HOUR);
+        if (b >= 0.05) meta.push("using " + b.toFixed(1) + "%/h of its weekly quota");
+      }
       const lastObserved = Math.max(0, ...(a.windows || []).map((w) => w.observed_at || 0));
       if (lastObserved) meta.push("quota seen " + dur(now - lastObserved) + " ago");
-      const retired = (a.retired_windows || []).map((w) => w.label + " limit: none reported since " + when(w.last_seen));
+      const chips = [];
+      if (r.next === a.auth_id) chips.push(chip("Next for new threads", "next"));
+      if (entry && entry.priority > 0) chips.push(chip("Used first", "", "Priority " + entry.priority + ": chosen before accounts with a lower priority, whatever their reset"));
+      if (a.plan) chips.push(chip(a.plan));
+      const notes = [];
+      const sim = weeklySim && weeklySim.get(a.auth_id);
+      if (sim && sim.unused && sim.unused.v >= 1) notes.push(el("div", { class: "expiring", text: "About " + pct(sim.unused.v) + " of its weekly quota expires unused at " + when(sim.unused.t) + " at this pace." }));
+      // A retired window that has a column says so in its meter; the others get a line here.
+      for (const w of a.retired_windows || []) {
+        if (!columns.includes(w.key)) notes.push(el("div", { class: "retired", text: "No " + w.label.toLowerCase() + " limit since " + when(w.last_seen) + "." }));
+      }
       row.append(el("div", { class: "who" }, [
-        el("div", { class: "label", title: maskEmail(a.label) }, [document.createTextNode(maskEmail(a.label)), a.plan ? el("span", { class: "chip", text: a.plan }) : null]),
+        el("div", { class: "label", title: acctName(a) }, [el("span", { class: "swatch", style: "background:" + colors.get(a.auth_id) }), document.createTextNode(acctName(a))]),
+        chips.length ? el("div", { class: "chips" }, chips) : null,
         accountState(a, now),
         el("div", { class: "meta", text: meta.join(" · ") }),
-        retired.length ? el("div", { class: "retired", text: retired.join(" · ") }) : null,
-      ]));
-      for (const key of ordered) row.append(meter(a, key, provider, now));
+      ].concat(notes, [accountActions(a, entry)])));
+      for (const key of columns) row.append(meter(a, key, provider, now));
       host.append(row);
     }
     return host;
@@ -1146,7 +1303,7 @@ textarea.sql {
 
   function accountState(a, now) {
     let icon = "✓", text = "Available", color = css("--good-text");
-    if (a.disabled) { icon = "–"; text = "Disabled"; color = css("--muted"); }
+    if (a.disabled) { icon = "–"; text = "Paused"; color = css("--muted"); }
     else if (!a.present) { icon = "–"; text = "Removed from hub"; color = css("--muted"); }
     else if (a.next_retry_at && a.next_retry_at > now) { icon = "!"; text = "Back in " + dur(a.next_retry_at - now); color = css("--critical"); }
     else if (a.unavailable) { icon = "!"; text = "Unavailable"; color = css("--serious"); }
@@ -1156,26 +1313,101 @@ textarea.sql {
     return box;
   }
 
+  // Pause and preference controls; they use the management API, which only the hub's own address accepts.
+  function accountActions(a, entry) {
+    if (!canManage() || !a.present || !entry || !entry.file_name) return null;
+    const pause = el("button", { class: "btn small", type: "button", text: a.disabled ? "Resume" : "Pause",
+      title: a.disabled ? "Let this account take requests again" : "Stop sending requests to this account; its threads move to another account" });
+    pause.addEventListener("click", () => accountAction(pause, "credentials/status", { name: entry.file_name, disabled: !a.disabled }));
+    const prefer = el("button", { class: "btn small", type: "button", text: entry.priority > 0 ? "Stop using first" : "Use first",
+      title: entry.priority > 0 ? "Let the routing order decide again" : "Send new threads here before any other account, whatever the resets" });
+    prefer.addEventListener("click", () => accountAction(prefer, "credentials/fields", { name: entry.file_name, priority: entry.priority > 0 ? 0 : 1 }));
+    return el("div", { class: "acct-actions" }, [pause, prefer]);
+  }
+  async function accountAction(button, path, body) {
+    button.disabled = true;
+    try {
+      await mgmtSend("PATCH", path, body);
+      setTimeout(load, 600);
+    } catch (err) {
+      banner("Could not change the account: " + err.message);
+      button.disabled = false;
+    }
+  }
+
+  // A meter for one window of one account. A window the account does not have gets no bar.
   function meter(a, key, provider, now) {
+    const label = windowLabel(provider, key);
+    const box = el("div", { class: "meter" });
+    const own = accountWindowKeys(a);
+    if (!own.has(key)) {
+      const plain = !key.includes("_") && !key.includes(":");
+      box.classList.add("absent");
+      box.append(el("div", { class: "row" }, [el("span", { text: label })]));
+      const gone = (a.retired_windows || []).find((w) => w.key === key);
+      box.append(el("div", { class: "when", text: plain && own.size ? "No " + label.toLowerCase() + " limit" : "Not reported yet",
+        title: gone ? "Last reported " + dtFull.format(gone.last_seen) : plain && own.size ? "This account does not report this window" : "Appears after the first request this window applies to" }));
+      return box;
+    }
     const w = (a.windows || []).find((x) => x.key === key);
     const hist = (data.quota.history[a.auth_id] || {})[key];
     let used = null, resets = 0;
     if (w) { used = w.used_pct; resets = w.resets_at; }
     else if (hist && hist.length) { const p = hist[hist.length - 1]; used = p[1]; resets = p[2]; }
-    const box = el("div", { class: "meter" });
     if (used == null) {
-      box.append(el("div", { class: "row" }, [el("span", { text: windowLabel(provider, key) }), el("b", { text: "—" })]));
-      box.append(el("div", { class: "when", text: "Not reported" }));
+      box.append(el("div", { class: "row" }, [el("span", { text: label }), el("b", { text: "—" })]));
+      box.append(el("div", { class: "when", text: "Not reported yet" }));
       return box;
     }
     let left = Math.max(0, 100 - used);
     if (resets > 0 && resets <= now) left = 100;
     const sev = left < 10 ? "--critical" : left < 30 ? "--warning" : "--good";
-    box.append(el("div", { class: "row" }, [el("span", { text: windowLabel(provider, key) }), el("b", { text: pct(left) + " left" })]));
+    box.append(el("div", { class: "row" }, [el("span", { text: label }), el("b", { text: pct(left) + " left" })]));
     box.append(el("div", { class: "track" }, [el("div", { class: "fill", style: "width:" + left + "%;background:" + css(sev) })]));
     const whenText = resets > now ? "resets in " + dur(resets - now) + " · " + when(resets) : resets > 0 ? "reset " + dur(now - resets) + " ago" : "no reset reported";
     box.append(el("div", { class: "when", text: whenText }));
     return box;
+  }
+
+  // ---------- render: prompt cache ----------
+  function renderCache() {
+    const tiles = $("cacheTiles");
+    tiles.textContent = "";
+    const c = data.cache;
+    if (!c) {
+      tiles.append(el("div", { class: "card empty", text: "This hub does not report cache lifetimes yet." }));
+      $("cacheTable").textContent = "";
+      return;
+    }
+    const t = c.totals || {};
+    const input = (t.input_tokens || 0) + (t.cache_read_tokens || 0) + (t.cache_write_tokens || 0);
+    const writes = t.cache_write_tokens || 0;
+    const long = t.cache_write_1h_tokens || 0;
+    const affinity = data.routing && data.routing.session_affinity ? dur(data.routing.affinity_ttl_ms) : "Off";
+    tiles.append(
+      tile("Input served from cache", pct(ratio(t.cache_read_tokens, input), 1), compact(t.cache_read_tokens) + " of " + compact(input) + " tokens"),
+      tile("Writes kept 1 hour", writes ? pct(ratio(long, writes)) : "—", writes ? compact(long) + " of " + compact(writes) + " written tokens" : "No cache writes yet"),
+      tile("Writes kept 5 minutes", writes ? pct(ratio(writes - long, writes)) : "—", "the default lifetime"),
+      tile("Thread stays on its account", affinity, "idle time before it may move"),
+    );
+    $("cacheSub").textContent = c.since > data.range.from
+      ? "Since " + dtFull.format(c.since) + ", when the hub started recording cache lifetimes."
+      : "In the selected range.";
+    const rows = (c.by_client || []).filter((r) => r.cache_write_tokens > 0 || r.cache_read_tokens > 0);
+    table($("cacheTable"), [
+      { label: "Machine", get: (r) => hostName(r.client_ip) },
+      { label: "Tool", get: (r) => r.client_kind || "unknown" },
+      { label: "Client key", get: (r) => r.api_key_label || "" },
+      { label: "From cache", num: true, get: (r) => pct(ratio(r.cache_read_tokens, r.input_tokens + r.cache_read_tokens + r.cache_write_tokens), 1) },
+      { label: "Written", num: true, get: (r) => compact(r.cache_write_tokens) },
+      { label: "Kept 1 hour", num: true, get: (r) => (r.cache_write_tokens ? pct(ratio(r.cache_write_1h_tokens, r.cache_write_tokens)) : "—") },
+      { label: "Lifetime", get: (r) => cacheLifetime(r) },
+    ], rows, "No cached requests since the hub started recording cache lifetimes.");
+  }
+  function cacheLifetime(r) {
+    if (!r.cache_write_tokens) return "reads only";
+    const share = r.cache_write_1h_tokens / r.cache_write_tokens;
+    return share >= 0.9 ? "1 hour" : share <= 0.1 ? "5 minutes" : "mixed";
   }
 
   // ---------- render: usage ----------
@@ -1833,7 +2065,7 @@ textarea.sql {
     if (!data) return;
     hideTip();
     // Each section renders on its own so one failure does not blank the rest of the page.
-    for (const part of [renderStatus, renderAlerts, renderPools, renderUsage, renderAccounts, renderWaste, renderThreads, renderThreadDetail, renderHealth, renderSessions, renderRecent, renderAdmin]) {
+    for (const part of [renderStatus, renderAlerts, renderRouting, renderPools, renderUsage, renderCache, renderAccounts, renderWaste, renderThreads, renderThreadDetail, renderHealth, renderSessions, renderRecent, renderAdmin]) {
       try { part(); } catch (err) { console.error(err); banner("Part of the page failed to render: " + err.message); }
     }
   }
@@ -1882,6 +2114,22 @@ textarea.sql {
     if (!res.ok) throw new Error((payload && payload.error) || res.status + " " + res.statusText);
     return payload;
   }
+  // Sends a change through the management API with the stored key. The HTTPS dashboard address forwards only
+  // reads, so changes work only at the hub's own address.
+  async function mgmtSend(method, path, body) {
+    const res = await fetch(new URL("/v8/management/" + path, location.origin), {
+      method, cache: "no-store", body: JSON.stringify(body),
+      headers: { Authorization: "Bearer " + getKey(), "Content-Type": "application/json" },
+    });
+    let payload = null;
+    try { payload = await res.json(); } catch (_) { /* keep status text */ }
+    if (!res.ok) {
+      const reason = (payload && (payload.message || payload.error)) || res.status + " " + res.statusText;
+      const hint = res.status === 403 || res.status === 405 ? " Open the dashboard at the hub's own address (http://<hub>:8317/insights) to change settings." : "";
+      throw new Error(reason + hint);
+    }
+    return payload;
+  }
   function banner(text) { const b = $("banner"); b.textContent = text || ""; b.hidden = !text; }
 
   async function load() {
@@ -1900,7 +2148,9 @@ textarea.sql {
       // Check the key with one request first: the hub bans an IP for 30 minutes after 5 failed attempts.
       const status = await api("status");
       const range = { from, to: now, accountsParams: { from, to: now, bucket_ms: bucket, tz_offset_min: tz } };
-      const [summary, quota, sessions, requests, accounts, waste, threads, health, alerts] = await Promise.all([
+      // Routing and cache reports are newer than the rest; an older hub without them still renders.
+      const optional = (promise) => promise.catch((err) => { if (err instanceof AuthError) throw err; return null; });
+      const [summary, quota, sessions, requests, accounts, waste, threads, health, alerts, routing, cache] = await Promise.all([
         api("summary", { from, to: now, bucket_ms: bucket, tz_offset_min: tz }),
         api("quota", { from: quotaFrom, to: now }),
         api("sessions", { from, to: now, limit: 50 }),
@@ -1910,9 +2160,11 @@ textarea.sql {
         api("threads", { from, to: now, sort: prefs.threadSort, limit: 50 }),
         api("health", { from, to: now, bucket_ms: bucket, tz_offset_min: tz }),
         api("alerts", { limit: 100 }),
+        optional(api("routing")),
+        optional(api("cache", { from, to: now })),
       ]);
       if (seq !== loadSeq) return;
-      data = { status, summary, quota, sessions, requests, accounts, waste, threads, health, alerts, range };
+      data = { status, summary, quota, sessions, requests, accounts, waste, threads, health, alerts, routing, cache, range };
       banner("");
       render();
       if (openThread) refreshThread();

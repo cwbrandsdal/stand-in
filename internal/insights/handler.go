@@ -42,6 +42,8 @@ func RegisterRoutes(group gin.IRoutes) {
 	group.GET("/insights/health", handleHealth)
 	group.GET("/insights/alerts", handleAlerts)
 	group.GET("/insights/overview", handleOverview)
+	group.GET("/insights/routing", handleRouting)
+	group.GET("/insights/cache", handleCache)
 
 	group.PUT("/insights/accounts/price", requireManagementKey, handleAccountPrice)
 	group.PUT("/insights/alerts/settings", requireManagementKey, handleAlertSettings)
@@ -375,17 +377,6 @@ func retiredWindows(view *accountView, seen map[string]windowSeen) []retiredWind
 	}
 	sort.Slice(out, func(i, j int) bool { return windowSortKey(out[i].Key) < windowSortKey(out[j].Key) })
 	return out
-}
-
-// windowLabel names a window key that only exists in history.
-func windowLabel(provider, key string) string {
-	if strings.EqualFold(provider, "claude") {
-		return claudeWindowLabel(key)
-	}
-	if namespace, rest, ok := strings.Cut(key, ":"); ok {
-		return namespace + " " + strings.ToLower(durationLabel(rest))
-	}
-	return durationLabel(key)
 }
 
 func parseRange(c *gin.Context) (time.Time, time.Time, bool) {

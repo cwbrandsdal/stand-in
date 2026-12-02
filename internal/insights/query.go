@@ -10,16 +10,18 @@ import (
 
 // Totals aggregates request and token counters for a slice of requests.
 type Totals struct {
-	Requests         int64   `json:"requests"`
-	Failed           int64   `json:"failed"`
-	InputTokens      int64   `json:"input_tokens"`
-	CacheReadTokens  int64   `json:"cache_read_tokens"`
-	CacheWriteTokens int64   `json:"cache_write_tokens"`
-	OutputTokens     int64   `json:"output_tokens"`
-	ReasoningTokens  int64   `json:"reasoning_tokens"`
-	TotalTokens      int64   `json:"total_tokens"`
-	AvgLatencyMs     float64 `json:"avg_latency_ms"`
-	AvgTTFTMs        float64 `json:"avg_ttft_ms"`
+	Requests         int64 `json:"requests"`
+	Failed           int64 `json:"failed"`
+	InputTokens      int64 `json:"input_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens"`
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+	// CacheWrite1hTokens is the part of CacheWriteTokens that went to a cache entry living an hour or longer.
+	CacheWrite1hTokens int64   `json:"cache_write_1h_tokens"`
+	OutputTokens       int64   `json:"output_tokens"`
+	ReasoningTokens    int64   `json:"reasoning_tokens"`
+	TotalTokens        int64   `json:"total_tokens"`
+	AvgLatencyMs       float64 `json:"avg_latency_ms"`
+	AvgTTFTMs          float64 `json:"avg_ttft_ms"`
 	// CostUSD is the API-equivalent cost of the priced requests.
 	CostUSD float64 `json:"cost_usd"`
 	// Unpriced counts requests with tokens but no known model price.
@@ -122,13 +124,14 @@ type RecentRequest struct {
 }
 
 const totalsColumns = `COUNT(*), COALESCE(SUM(failed),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0),
-	COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
+	COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_write_1h_tokens),0),
+	COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
 	COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0),
 	COALESCE(SUM(CASE WHEN cost_usd IS NULL AND total_tokens > 0 THEN 1 ELSE 0 END),0),
 	AVG(CASE WHEN latency_ms > 0 THEN latency_ms END), AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END)`
 
 func totalsTargets(t *Totals, latency, ttft *sql.NullFloat64) []any {
-	return []any{&t.Requests, &t.Failed, &t.InputTokens, &t.CacheReadTokens, &t.CacheWriteTokens,
+	return []any{&t.Requests, &t.Failed, &t.InputTokens, &t.CacheReadTokens, &t.CacheWriteTokens, &t.CacheWrite1hTokens,
 		&t.OutputTokens, &t.ReasoningTokens, &t.TotalTokens, &t.CostUSD, &t.Unpriced, latency, ttft}
 }
 
