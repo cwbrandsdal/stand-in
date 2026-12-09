@@ -121,8 +121,50 @@ settings above. For Codex, choose **Use existing CLI**; **Continue with ChatGPT*
 limits, use **Settings → Providers → Usage providers → Add hub** with `http://192.168.1.134:8317` and the
 management key.
 
+The hub treats T3 Code (`native-entrypoints: ["t3-code"]` under `upstream.claude.header-defaults`) as native
+Claude Code, so T3 Code's own Claude Code version reaches Anthropic. Without it, the hub rewrites the request to
+the built-in Claude Code 2.1.280 profile, and Anthropic rejects models that need a newer client (Fable 5.2 needs
+2.1.290 or newer). On a hub installed before 9 November 2026, add that block to `config.yaml` by hand; the hub
+reloads it automatically.
+
 House rules from the T3 Code guide: use the Claude subscriptions only through Claude Code, and never serve
 other people's traffic through the hub.
+
+## Routing
+
+`routing.strategy: "reset-aware"` sends each new thread to the account whose weekly quota resets soonest, so
+quota that would otherwise expire unused at a weekly reset is spent first. Weekly windows recur on a fixed
+schedule per account, while 5-hour windows only limit the pace, so the weekly reset decides the order. An
+account with under 2% left in any window moves to the back; one that hits a limit cools down until the reset
+Anthropic reports, and the request moves on to the next account without an error reaching the client. Quota
+readings are kept in memory, so after a restart (or for a newly added account) an account that has not answered
+yet gets the next new thread first; its first answer then places it by its reset. A credential `priority` in an
+auth file still comes first ("Use first" on the dashboard sets it), so leave it unset to let the resets decide.
+
+Session affinity (`session-affinity-ttl: "1h"`) keeps a working thread on its account so its prompt cache stays
+valid; only new threads and threads idle for an hour follow the order. The dashboard's Routing card switches
+between soonest reset first, round robin and fill first. Changes go through the management API, so they work
+only at the hub's own address with the management key; `insights.brandsdal.io` forwards reads only.
+
+## Prompt cache
+
+Claude keeps a cached prompt for 5 minutes by default, or 1 hour when the request asks for it, and every cache
+hit restarts the timer. Writing to the 1-hour cache costs more per token than writing to the 5-minute one
+(2× and 1.25× the input price on the API), reading costs a fraction of either, and a thread that pauses longer
+than its cache lifetime writes the whole conversation again on its next turn. Claude Code requests the 1-hour
+lifetime for its main conversation only when it is signed in to a Claude subscription itself
+([How Claude Code uses prompt caching](https://code.claude.com/docs/en/prompt-caching)). Pointed at the hub
+with a client key it counts as an API-key login and requests 5 minutes, unless its settings set
+`"promptCacheTtl": "1h"` (or `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`; Claude Code 2.1.242 or later). Subagents,
+compaction and titles use 5 minutes unless `subagentPromptCacheTtl` is set. The hub forwards a confirmed Claude
+Code request's cache settings unchanged; it raises bare cache markers to 1 hour only on requests it rewrites as
+Claude Code for other clients. The cache is per account, so a thread that moves account writes it again.
+
+On OpenAI's API, organizations without Zero Data Retention get extended caching by default (typically about 30
+minutes, up to 24 hours), and GPT-5.6 and later keep a cached prompt at least 30 minutes, or 12 hours on request
+([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)). Codex on a ChatGPT plan gets
+whatever OpenAI's backend applies, and its responses report no lifetime. The Prompt cache section records
+lifetimes from 9 November 2026 on.
 
 ## Insights dashboard and database
 
@@ -131,15 +173,22 @@ through Caddy on Coruscant, which forwards only the dashboard routes; see
 `X:\10-Operations\server\caddy\runbooks\insights-https-lan-vpn-access.md`) has these sections, top to bottom:
 
 - **Alerts**: open alerts, most severe first (see [Alerts and Luna](#alerts-and-luna)).
-- **Quota pools**: pooled quota per provider with recorded history, a projection at the current burn rate with
-  each account's resets, drain rate, and every account's current windows (5-hour where the plan has one, weekly,
-  model-specific). A window an account stopped reporting is dropped once its period has ended and the account's
-  other windows have kept arriving for 6 hours; the account then shows "none reported since …". Anthropic removed
-  the 5-hour window for verified Claude Ultra accounts from 30 October 2026 (Pro and Max keep it; see
-  [usage limits](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)), so an
-  Ultra account shows only weekly windows. The 5-hour option appears only while some account still reports one.
+- **Quota and routing**: the routing strategy (see [Routing](#routing)), then one card per provider. Each card
+  says where new threads go and why, and charts every account's own window as its own line (0–100%, recorded,
+  then projected at the current burn following the routing), with each reset marked. Plans differ in size, so
+  the dashboard never adds accounts' percentages together. The stats show how many accounts can take work, the
+  next reset, how much quota would expire unused at each account's reset at the current pace, and the first
+  account to run out. Account rows come in routing order with their own windows only: an account without a
+  5-hour window shows "No 5-hour limit" and no bar. A window an account stopped reporting is dropped once its
+  period has ended and the account's other windows have kept arriving for 6 hours. Anthropic removed the 5-hour
+  window for verified Claude Ultra accounts from 30 October 2026 (Pro and Max keep it; see
+  [usage limits](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)). The
+  5-hour chart option appears only while some account still reports one. With the management key, at the hub's
+  own address, an account row can be paused or set to be used first.
 - **Usage**: tokens, requests, API value, cache hit rate and latency, by model, account, machine and tool, plus a
   weekday/hour heatmap.
+- **Prompt cache**: the share of input served from cache, how much of each machine and tool's cache writes were
+  kept 1 hour or 5 minutes, and how long a thread stays on its account (see [Prompt cache](#prompt-cache)).
 - **Accounts**: each account's share of its provider's traffic, API value, monthly pace against the plan price,
   the window closest to its limit, a tokens-per-account chart per provider, and sessions that moved between
   accounts (failover after an error, or affinity expiry after an idle gap).
@@ -186,13 +235,14 @@ Prompts and responses are never stored. Client keys are stored only as a 4-byte 
 `<machine>` label.
 
 `data\insights.db` is SQLite in WAL mode, safe to read while the hub runs. Timestamps are Unix milliseconds (UTC).
-The hub upgrades older databases on start (`PRAGMA user_version` 1): it adds the new columns and classifies
+The hub upgrades older databases on start (`PRAGMA user_version` 3): it adds the new columns and classifies
 earlier failures from their status code. A Claude 429 that the same session retried successfully within 15
-seconds is taken to be a fast-mode refusal.
+seconds is taken to be a fast-mode refusal. Version 3 adds `cache_write_1h_tokens` and records in `meta`
+(`cache_ttl_since_ms`) when it started, since older rows did not split cache writes by lifetime.
 
 | Table | Rows |
 | --- | --- |
-| `requests` | One per upstream request: provider, model, account, machine IP, tool, client-key label, session, status, latency, TTFT, token buckets (uncached input, cache read, cache write, output, reasoning), `error_class` (why a failed request failed: `fast_mode`, `rate_limit`, `overloaded`, `upstream_auth`, `context_length`, `model_not_found`, `bad_request`, `client_cancelled`, `stream_truncated`, `upstream_error`, `other`) and `cost_usd` (API value; NULL for unknown models). |
+| `requests` | One per upstream request: provider, model, account, machine IP, tool, client-key label, session, status, latency, TTFT, token buckets (uncached input, cache read, cache write, output, reasoning), `cache_write_1h_tokens` (the part of the cache write kept an hour or longer), `error_class` (why a failed request failed: `fast_mode`, `rate_limit`, `overloaded`, `upstream_auth`, `context_length`, `model_not_found`, `bad_request`, `client_cancelled`, `stream_truncated`, `upstream_error`, `other`) and `cost_usd` (API value; NULL for unknown models). |
 | `quota_samples` | Quota window observations per account: `window_key` (`5h`, `7d`, `7d_oi` = Fable weekly, …), `used_pct`, `resets_at_ms`. |
 | `accounts` | Latest label, email and plan per credential, and `monthly_usd` (the plan price set on the dashboard). |
 | `alerts` | Raised alerts: kind, severity, title and text, Luna fingerprint, delivery to Luna (`push_status`), when it was marked seen, and when and how it resolved. |
@@ -256,6 +306,33 @@ reset and, when the recent burn rate gets there first, when it runs out), each p
 and monthly pace against its plan price, today's totals and three costliest threads, today's waste and the
 number of open alerts.
 
+### Antigravity quota (Gemini)
+
+The hub does not route Antigravity traffic. Antigravity's terms forbid using its sign-in in other software (§6(a)),
+and Google AI Pro and Ultra moved from Gemini CLI to Antigravity on 2026-06-18. The hub can still show this quota
+by running the official Antigravity CLI. With `INSIGHTS_AGY_PATH` set, it runs `agy usage --json` (CLI v1.5.22 or
+later) every five minutes and records each model group's 5-hour and weekly windows as one quota-only account. That
+account gets burn rates, run-out projections and alerts like any other. The Gemini group uses the plain `5h` and
+`7d` keys; other groups are namespaced, such as `3p:7d` for Claude and GPT models. The quota is shared, so the
+numbers include everything that uses that Google account: the IDE and the CLI on any machine.
+
+The terms allow running the unmodified CLI headless, and `agy usage` spends no quota. The CLI keeps its own sign-in.
+The hub never reads that token, passes the CLI no secrets from `.env`, and never sends a prompt through it.
+
+Set it up once on the hub's host, as the service user:
+
+1. Install the CLI into a home of its own inside the runtime directory, for example
+   `HOME=/opt/cliproxyapi/agy bash install.sh` (the installer is `https://antigravity.google/cli/install.sh`;
+   read it first).
+2. Sign in by running `agy` with that `HOME` in a terminal. Over SSH it prints a Google sign-in URL and asks for
+   the code. Choose **Google OAuth**, leave the data-sharing box unticked, and answer **No, exit** to the folder
+   trust question. Without a desktop keyring, the token is saved to
+   `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`, readable by that user only.
+3. Set `INSIGHTS_AGY_PATH` and `INSIGHTS_AGY_HOME` in `.env` and restart the hub.
+
+If the sign-in lapses, the dashboard marks the account **Quota not readable** and gives the CLI's message. Repeat
+step 2 to sign in again.
+
 ### Backups
 
 With `INSIGHTS_BACKUP_DIR` set (`Install-Hub.ps1` adds `D:\Knowledge\70-Backups\cliproxyapi`), the hub writes a
@@ -280,6 +357,10 @@ In `.env` in the runtime directory:
 | `INSIGHTS_WASTE_IDLE_MINUTES`, `INSIGHTS_WASTE_REWRITE_TOKENS` | `5`, `20000` | Idle gap and cache write that count as a cache rewrite. |
 | `INSIGHTS_LUNA_ALERTS_URL` | | Luna's alert webhook for the hub's source (written by `Connect-HubToLuna.ps1`). |
 | `INSIGHTS_DASHBOARD_URL` | | Dashboard link attached to alerts sent to Luna. |
+| `INSIGHTS_AGY_PATH` | off | Antigravity CLI binary to read quota from (see above). |
+| `INSIGHTS_AGY_HOME` | the hub's `HOME` | `HOME` for the CLI, where its sign-in lives. |
+| `INSIGHTS_AGY_INTERVAL` | `5m` | How often to read it (at least `1m`). |
+| `INSIGHTS_AGY_LABEL`, `INSIGHTS_AGY_PLAN` | `Antigravity`, none | Account name and plan shown for it. |
 | `INSIGHTS_DB_PATH` | `data\insights.db` | Database location. |
 | `INSIGHTS_DISABLED` | | `1` turns recording off. |
 

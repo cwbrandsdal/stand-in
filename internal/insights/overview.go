@@ -42,6 +42,10 @@ type OverviewAccount struct {
 	State       string           `json:"state"`
 	AvailableAt int64            `json:"available_at,omitempty"`
 	Windows     []OverviewWindow `json:"windows"`
+	// Source is "agy" for a quota-only account read from the Antigravity CLI. It is unavailable while its last
+	// read failed, and StatusMessage says why.
+	Source        string `json:"source,omitempty"`
+	StatusMessage string `json:"status_message,omitempty"`
 }
 
 // OverviewWindow is one quota window. RunsOutAt is set only when the recent burn rate reaches 100%
@@ -124,6 +128,17 @@ func (s *Service) overview(ctx context.Context, now time.Time) (*Overview, error
 			}
 			out.Accounts = append(out.Accounts, s.overviewAccount(ctx, auth, usage[auth.ID], now))
 		}
+	}
+	for _, external := range s.externalAccounts() {
+		account := OverviewAccount{
+			AuthID: external.AuthID, Provider: external.Provider, Label: external.Label, Plan: external.Plan,
+			MonthlyUSD: usage[external.AuthID].MonthlyUSD, State: "available", Source: external.Source,
+			Windows: s.overviewWindows(ctx, external.AuthID, external.Windows, now),
+		}
+		if external.Error != "" {
+			account.State, account.StatusMessage = "unavailable", external.Error
+		}
+		out.Accounts = append(out.Accounts, account)
 	}
 	sort.SliceStable(out.Accounts, func(i, j int) bool {
 		if out.Accounts[i].Provider != out.Accounts[j].Provider {
@@ -254,27 +269,34 @@ func (s *Service) overviewAccount(ctx context.Context, auth *coreauth.Auth, usag
 	case auth.Unavailable:
 		account.State = "unavailable"
 	}
-	for _, w := range windowsForAuth(auth) {
+	account.Windows = s.overviewWindows(ctx, auth.ID, windowsForAuth(auth), now)
+	return account
+}
+
+// overviewWindows adds the recent burn rate and, when it gets there before the reset, the run-out time.
+func (s *Service) overviewWindows(ctx context.Context, authID string, windows []QuotaWindow, now time.Time) []OverviewWindow {
+	out := make([]OverviewWindow, 0, len(windows))
+	for _, w := range windows {
 		item := OverviewWindow{Key: w.Key, Label: w.Label, UsedPct: w.UsedPct, WindowMinutes: w.WindowMinutes,
 			ResetsAt: unixMilliOrZero(w.ResetsAt), ObservedAt: unixMilliOrZero(w.ObservedAt)}
 		if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
 			// The window reset after this observation; the next period's reset is not known yet.
 			item.UsedPct, item.ResetsAt = 0, 0
-			account.Windows = append(account.Windows, item)
+			out = append(out, item)
 			continue
 		}
 		at := w.ObservedAt
 		if at.IsZero() {
 			at = now
 		}
-		prev, ok, errHistory := s.store.quotaUsedAt(ctx, auth.ID, w.Key, at.Add(-projectionLookback(w.WindowMinutes)))
+		prev, ok, errHistory := s.store.quotaUsedAt(ctx, authID, w.Key, at.Add(-projectionLookback(w.WindowMinutes)))
 		if errHistory != nil {
 			log.Warnf("insights: %v", errHistory)
 		}
 		if p, projected := projectWindow(w, prev, ok && errHistory == nil, at); projected {
 			item.RunsOutAt, item.BurnPerHour = p.HitAt.UnixMilli(), p.PerHour
 		}
-		account.Windows = append(account.Windows, item)
+		out = append(out, item)
 	}
-	return account
+	return out
 }

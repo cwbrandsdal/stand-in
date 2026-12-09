@@ -833,6 +833,109 @@ func TestQuotaListsRetiredWindows(t *testing.T) {
 	}
 }
 
+func TestRoutingOrdersAccountsBySoonestReset(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	store := openTestStore(t)
+	svc := &Service{store: store}
+	previous := current.Swap(svc)
+	defer current.Store(previous)
+	manager := coreauth.NewManager(nil, coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+		Fallback: &coreauth.ResetAwareSelector{},
+		TTL:      time.Hour,
+	}), nil)
+	SetAuthManager(manager)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	quota := func(weeklyUsed string, weeklyReset time.Time) coreauth.QuotaState {
+		return coreauth.QuotaState{ObservedAt: now.Add(-time.Minute), Signals: map[string]string{
+			"Anthropic-Ratelimit-Unified-7d-Utilization": weeklyUsed,
+			"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(weeklyReset.Unix(), 10),
+		}}
+	}
+	ultra := &coreauth.Auth{ID: "ultra", Provider: "claude", FileName: "auths/claude-ultra.json", Quota: quota("0.70", now.Add(33*time.Hour))}
+	plus := &coreauth.Auth{ID: "max", Provider: "claude", Quota: quota("0.01", now.Add(155*time.Hour))}
+	paused := &coreauth.Auth{ID: "paused", Provider: "claude", Disabled: true, Status: coreauth.StatusDisabled}
+	for _, auth := range []*coreauth.Auth{plus, paused, ultra} {
+		if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+			t.Fatalf("register %s: %v", auth.ID, errRegister)
+		}
+	}
+	if errInsert := store.insertRequests(ctx, []requestRow{
+		{TS: now.Add(-10 * time.Minute), Provider: "claude", AuthID: "ultra", SessionID: "s1"},
+		{TS: now.Add(-5 * time.Minute), Provider: "claude", AuthID: "ultra", SessionID: "s2"},
+		{TS: now.Add(-2 * time.Hour), Provider: "claude", AuthID: "max", SessionID: "s3"},
+	}); errInsert != nil {
+		t.Fatalf("insert requests: %v", errInsert)
+	}
+
+	engine := gin.New()
+	RegisterRoutes(engine.Group("/v8/management"))
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/insights/routing", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("routing = %d %s", rec.Code, rec.Body.String())
+	}
+	var view routingView
+	if errDecode := json.Unmarshal(rec.Body.Bytes(), &view); errDecode != nil {
+		t.Fatalf("decode: %v", errDecode)
+	}
+	if view.Strategy != "reset-aware" || !view.SessionAffinity || view.AffinityTTLMs != time.Hour.Milliseconds() {
+		t.Fatalf("strategy = %q affinity %v ttl %d", view.Strategy, view.SessionAffinity, view.AffinityTTLMs)
+	}
+	if len(view.Providers) != 1 {
+		t.Fatalf("providers = %+v", view.Providers)
+	}
+	claude := view.Providers[0]
+	if claude.Next != "ultra" || len(claude.Order) != 3 {
+		t.Fatalf("next = %q order = %+v", claude.Next, claude.Order)
+	}
+	first, second, last := claude.Order[0], claude.Order[1], claude.Order[2]
+	if first.AuthID != "ultra" || first.Tier != "active" || first.RemainingPct != 30 || first.DeadlineWindow != "7d" ||
+		first.FileName != "claude-ultra.json" || first.ActiveSessions != 2 {
+		t.Fatalf("first = %+v", first)
+	}
+	if second.AuthID != "max" || second.ActiveSessions != 0 {
+		t.Fatalf("second = %+v", second)
+	}
+	if last.AuthID != "paused" || last.Tier != "disabled" {
+		t.Fatalf("last = %+v", last)
+	}
+}
+
+func TestRequestRowRecordsLongCacheWrites(t *testing.T) {
+	oneHour, fiveMinutes := int64(3000), int64(500)
+	record := coreusage.Record{
+		Provider: "claude",
+		Model:    "claude-opus-5-5",
+		Detail: coreusage.Detail{
+			InputTokens:           10,
+			CacheCreationTokens:   3500,
+			CacheCreation1hTokens: &oneHour,
+			CacheCreation5mTokens: &fiveMinutes,
+			OutputTokens:          20,
+		},
+	}
+	row := buildRequestRow(context.Background(), record, "")
+	if row.CacheWriteTokens != 3500 || row.CacheWrite1hTokens != 3000 {
+		t.Fatalf("cache writes = %d, 1h = %d, want 3500 and 3000", row.CacheWriteTokens, row.CacheWrite1hTokens)
+	}
+
+	store := openTestStore(t)
+	ctx := context.Background()
+	row.TS = time.Now().UTC()
+	if errInsert := store.insertRequests(ctx, []requestRow{row}); errInsert != nil {
+		t.Fatalf("insert: %v", errInsert)
+	}
+	summary, errSummary := store.summary(ctx, row.TS.Add(-time.Minute), row.TS.Add(time.Minute), time.Hour, 0)
+	if errSummary != nil {
+		t.Fatalf("summary: %v", errSummary)
+	}
+	if summary.Totals.CacheWrite1hTokens != 3000 {
+		t.Fatalf("summary 1h cache writes = %d, want 3000", summary.Totals.CacheWrite1hTokens)
+	}
+}
+
 func TestBackupAndPrune(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS requests (
 	input_tokens       INTEGER NOT NULL DEFAULT 0,
 	cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
 	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
 	output_tokens      INTEGER NOT NULL DEFAULT 0,
 	reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
 	total_tokens       INTEGER NOT NULL DEFAULT 0,
@@ -120,8 +122,9 @@ CREATE TABLE IF NOT EXISTS meta (
 `
 
 // schemaVersion is stored in PRAGMA user_version. Version 1 adds error classes, API-equivalent cost
-// and plan prices to databases created before them; version 2 adds Luna delivery and resolution to alerts.
-const schemaVersion = 2
+// and plan prices to databases created before them; version 2 adds Luna delivery and resolution to alerts;
+// version 3 records how many cache-write tokens went to a cache entry that lives an hour or longer.
+const schemaVersion = 3
 
 // Store wraps the insights SQLite database.
 type Store struct {
@@ -161,11 +164,14 @@ type requestRow struct {
 	InputTokens      int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
-	OutputTokens     int64
-	ReasoningTokens  int64
-	TotalTokens      int64
-	ReasoningEffort  string
-	ServiceTier      string
+	// CacheWrite1hTokens is the part of CacheWriteTokens written to an entry that lives an hour or longer;
+	// the rest uses the 5-minute default.
+	CacheWrite1hTokens int64
+	OutputTokens       int64
+	ReasoningTokens    int64
+	TotalTokens        int64
+	ReasoningEffort    string
+	ServiceTier        string
 	// ErrorClass names why a failed request failed (see classifyFailure); empty on success.
 	ErrorClass string
 	// CostUSD is the API list-price equivalent; invalid when the model has no known price.
@@ -238,6 +244,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	for _, column := range []struct{ table, name, kind string }{
 		{"requests", "error_class", "TEXT"},
 		{"requests", "cost_usd", "REAL"},
+		{"requests", "cache_write_1h_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"accounts", "monthly_usd", "REAL"},
 		{"alerts", "fingerprint", "TEXT"},
 		{"alerts", "resolves_ms", "INTEGER"},
@@ -260,11 +267,19 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, errExec := s.db.ExecContext(ctx, `UPDATE alerts SET fingerprint = dedupe_key WHERE fingerprint IS NULL`); errExec != nil {
 		return fmt.Errorf("insights: backfill alert fingerprints: %w", errExec)
 	}
+	// Rows written before version 3 never split cache writes by lifetime, so cache reports start here.
+	if _, errExec := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)`,
+		metaCacheTTLSince, strconv.FormatInt(time.Now().UnixMilli(), 10)); errExec != nil {
+		return fmt.Errorf("insights: record cache lifetime start: %w", errExec)
+	}
 	if _, errExec := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); errExec != nil {
 		return fmt.Errorf("insights: write schema version: %w", errExec)
 	}
 	return nil
 }
+
+// metaCacheTTLSince holds when requests started recording cache writes by lifetime (Unix milliseconds).
+const metaCacheTTLSince = "cache_ttl_since_ms"
 
 // addColumnIfMissing adds a column; table, name and kind are trusted constants.
 func (s *Store) addColumnIfMissing(ctx context.Context, table, name, kind string) error {
@@ -365,8 +380,8 @@ func (s *Store) insertRequests(ctx context.Context, rows []requestRow) error {
 		account, api_key_fp, api_key_label, client_ip, user_agent, client_kind, session_id, parent_session_id,
 		stream, failed, status_code, fail_code, latency_ms, ttft_ms, input_tokens, cache_read_tokens,
 		cache_write_tokens, output_tokens, reasoning_tokens, total_tokens, reasoning_effort, service_tier,
-		error_class, cost_usd
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		error_class, cost_usd, cache_write_1h_tokens
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if errPrepare != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("insights: prepare request insert: %w", errPrepare)
@@ -378,7 +393,7 @@ func (s *Store) insertRequests(ctx context.Context, rows []requestRow) error {
 			row.UserAgent, row.ClientKind, row.SessionID, row.ParentSessionID, boolInt(row.Stream), boolInt(row.Failed),
 			row.StatusCode, row.FailCode, row.LatencyMs, row.TTFTMs, row.InputTokens, row.CacheReadTokens,
 			row.CacheWriteTokens, row.OutputTokens, row.ReasoningTokens, row.TotalTokens, row.ReasoningEffort,
-			row.ServiceTier, nullString(row.ErrorClass), row.CostUSD,
+			row.ServiceTier, nullString(row.ErrorClass), row.CostUSD, row.CacheWrite1hTokens,
 		); errExec != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()

@@ -178,8 +178,9 @@ func TestAPIKeyIdentity(t *testing.T) {
 
 func TestClientKind(t *testing.T) {
 	cases := map[string]string{
-		"claude-cli/2.1.270 (external, sdk-ts)":             "claude-code",
-		"codex_cli_rs/0.154.0 (Windows 10.0.26200; x86_64)": "codex",
+		"claude-cli/2.1.270 (external, sdk-ts)":                     "claude-code",
+		"claude-cli/2.1.321 (external, t3-code, agent-sdk/0.3.321)": "t3",
+		"codex_cli_rs/0.154.0 (Windows 10.0.26200; x86_64)":         "codex",
 		"curl/8.9.1":         "curl",
 		"":                   "unknown",
 		"SomeTool/1.0 extra": "sometool",

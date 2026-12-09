@@ -492,24 +492,21 @@ func (s *Store) resolveAlerts(ctx context.Context, now time.Time) error {
 }
 
 func (s *Service) liveQuotaAlerts(ctx context.Context, settings AlertSettings, now time.Time) []alertRow {
-	manager := authManager.Load()
-	if manager == nil || (settings.QuotaPct <= 0 && settings.ProjectionMinPct <= 0) {
+	if settings.QuotaPct <= 0 && settings.ProjectionMinPct <= 0 {
 		return nil
 	}
-	auths := manager.List()
+	var auths []*coreauth.Auth
+	if manager := authManager.Load(); manager != nil {
+		auths = manager.List()
+	}
 	perProvider := make(map[string]int)
 	for _, auth := range auths {
 		if auth != nil && auth.ID != "" && !auth.Disabled {
 			perProvider[auth.Provider]++
 		}
 	}
-	var out []alertRow
-	for _, auth := range auths {
-		if auth == nil || auth.ID == "" || auth.Disabled || !coreauth.ProviderSupportsQuotaObservation(auth.Provider) {
-			continue
-		}
-		authID := auth.ID
-		history := func(windowKey string, at time.Time) (quotaPoint, bool) {
+	history := func(authID string) func(windowKey string, at time.Time) (quotaPoint, bool) {
+		return func(windowKey string, at time.Time) (quotaPoint, bool) {
 			point, ok, errHistory := s.store.quotaUsedAt(ctx, authID, windowKey, at)
 			if errHistory != nil {
 				log.Warnf("insights: %v", errHistory)
@@ -517,7 +514,16 @@ func (s *Service) liveQuotaAlerts(ctx context.Context, settings AlertSettings, n
 			}
 			return point, ok
 		}
-		out = append(out, quotaAlerts(settings, auth.Provider, authID, accountLabel(auth), perProvider[auth.Provider] > 1, windowsForAuth(auth), now, history)...)
+	}
+	var out []alertRow
+	for _, auth := range auths {
+		if auth == nil || auth.ID == "" || auth.Disabled || !coreauth.ProviderSupportsQuotaObservation(auth.Provider) {
+			continue
+		}
+		out = append(out, quotaAlerts(settings, auth.Provider, auth.ID, accountLabel(auth), perProvider[auth.Provider] > 1, windowsForAuth(auth), now, history(auth.ID))...)
+	}
+	for _, account := range s.externalAccounts() {
+		out = append(out, quotaAlerts(settings, account.Provider, account.AuthID, account.Label, false, account.Windows, now, history(account.AuthID))...)
 	}
 	return out
 }

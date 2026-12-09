@@ -42,6 +42,8 @@ func RegisterRoutes(group gin.IRoutes) {
 	group.GET("/insights/health", handleHealth)
 	group.GET("/insights/alerts", handleAlerts)
 	group.GET("/insights/overview", handleOverview)
+	group.GET("/insights/routing", handleRouting)
+	group.GET("/insights/cache", handleCache)
 
 	group.PUT("/insights/accounts/price", requireManagementKey, handleAccountPrice)
 	group.PUT("/insights/alerts/settings", requireManagementKey, handleAlertSettings)
@@ -220,6 +222,8 @@ type accountView struct {
 	BlockedModels []blockedModel `json:"blocked_models,omitempty"`
 	// RetiredWindows lists windows in the stored history that the account no longer reports.
 	RetiredWindows []retiredWindowView `json:"retired_windows,omitempty"`
+	// Source is "agy" for an account read from the Antigravity CLI: quota only, never routed by the hub.
+	Source string `json:"source,omitempty"`
 }
 
 func handleQuota(c *gin.Context) {
@@ -257,8 +261,11 @@ func handleQuota(c *gin.Context) {
 			views[auth.ID] = liveAccountView(auth, now)
 		}
 	}
+	for _, account := range svc.externalAccounts() {
+		views[account.AuthID] = externalAccountView(account)
+	}
 	for _, row := range known {
-		if _, live := views[row.AuthID]; live || !coreauth.ProviderSupportsQuotaObservation(row.Provider) {
+		if _, live := views[row.AuthID]; live || !recordsQuota(row.Provider) {
 			if view := views[row.AuthID]; view != nil {
 				view.LastSeenAt = row.SeenAt.UnixMilli()
 			}
@@ -329,8 +336,40 @@ func liveAccountView(auth *coreauth.Auth, now time.Time) *accountView {
 	if nextRetry.After(now) {
 		view.NextRetryAt = nextRetry.UnixMilli()
 	}
-	for _, window := range windowsForAuth(auth) {
-		view.Windows = append(view.Windows, windowView{
+	view.Windows = windowViews(windowsForAuth(auth))
+	for model, state := range auth.ModelStates {
+		if state == nil || !state.Unavailable || !state.NextRetryAfter.After(now) {
+			continue
+		}
+		view.BlockedModels = append(view.BlockedModels, blockedModel{Model: model, Until: state.NextRetryAfter.UnixMilli()})
+	}
+	sort.Slice(view.BlockedModels, func(i, j int) bool { return view.BlockedModels[i].Model < view.BlockedModels[j].Model })
+	return view
+}
+
+// externalAccountView shows a quota-only account. A failed read keeps the last windows and reports the error as
+// the account's status message.
+func externalAccountView(account *externalAccount) *accountView {
+	view := &accountView{
+		AuthID:   account.AuthID,
+		Provider: account.Provider,
+		Label:    account.Label,
+		Plan:     account.Plan,
+		Source:   account.Source,
+		Present:  true,
+		Status:   "active",
+		Windows:  windowViews(account.Windows),
+	}
+	if account.Error != "" {
+		view.Status, view.StatusMessage = "error", account.Error
+	}
+	return view
+}
+
+func windowViews(windows []QuotaWindow) []windowView {
+	views := make([]windowView, 0, len(windows))
+	for _, window := range windows {
+		views = append(views, windowView{
 			Key:           window.Key,
 			Label:         window.Label,
 			UsedPct:       window.UsedPct,
@@ -340,14 +379,7 @@ func liveAccountView(auth *coreauth.Auth, now time.Time) *accountView {
 			ObservedAt:    unixMilliOrZero(window.ObservedAt),
 		})
 	}
-	for model, state := range auth.ModelStates {
-		if state == nil || !state.Unavailable || !state.NextRetryAfter.After(now) {
-			continue
-		}
-		view.BlockedModels = append(view.BlockedModels, blockedModel{Model: model, Until: state.NextRetryAfter.UnixMilli()})
-	}
-	sort.Slice(view.BlockedModels, func(i, j int) bool { return view.BlockedModels[i].Model < view.BlockedModels[j].Model })
-	return view
+	return views
 }
 
 // retiredWindows lists the stored windows an account no longer reports, judged against its newest observation
@@ -375,17 +407,6 @@ func retiredWindows(view *accountView, seen map[string]windowSeen) []retiredWind
 	}
 	sort.Slice(out, func(i, j int) bool { return windowSortKey(out[i].Key) < windowSortKey(out[j].Key) })
 	return out
-}
-
-// windowLabel names a window key that only exists in history.
-func windowLabel(provider, key string) string {
-	if strings.EqualFold(provider, "claude") {
-		return claudeWindowLabel(key)
-	}
-	if namespace, rest, ok := strings.Cut(key, ":"); ok {
-		return namespace + " " + strings.ToLower(durationLabel(rest))
-	}
-	return durationLabel(key)
 }
 
 func parseRange(c *gin.Context) (time.Time, time.Time, bool) {

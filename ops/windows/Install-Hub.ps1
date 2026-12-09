@@ -142,7 +142,8 @@ access:
 $keyLines
 
 routing:
-  strategy: "round-robin"
+  # New threads go to the account whose weekly quota resets soonest, so quota that would expire unused is spent first.
+  strategy: "reset-aware"
   # Keep each session on one account so its prompt cache is reused.
   session-affinity: true
   session-affinity-ttl: "1h"
@@ -160,6 +161,13 @@ observability:
     logging-to-file: true
     logs-max-total-size-mb: 200
     request-log: false
+
+upstream:
+  claude:
+    header-defaults:
+      # T3 Code runs genuine Claude Code. Treat it as native so its own client version passes
+      # through instead of the built-in 2.1.280 profile (newer models such as Fable 5.2 need 2.1.290+).
+      native-entrypoints: ["t3-code"]
 "@
     Set-Content -LiteralPath $configPath -Value $yaml -Encoding utf8NoBOM
     Write-Host "Wrote $configPath"
