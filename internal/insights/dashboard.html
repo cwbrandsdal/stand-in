@@ -1153,7 +1153,11 @@ textarea.sql {
         el("span", { class: "sub", text: active.length + (active.length === 1 ? " account" : " accounts") })]),
       el("span", { class: "sub", text: windowKey ? windowLabel(provider, windowKey) + " limits" : "" }),
     ]));
-    card.append(routingLine(provider, accounts, now));
+    // Accounts read from the Antigravity CLI only report quota; the hub routes no requests to them.
+    const quotaOnly = accounts.length > 0 && accounts.every((a) => a.source === "agy");
+    card.append(quotaOnly
+      ? el("div", { class: "routing-line", text: "Read from the official Antigravity CLI on the hub every few minutes. It covers everything that uses this Google account's Antigravity quota (the IDE and the CLI on any machine); the hub sends no " + providerName(provider) + " requests." })
+      : routingLine(provider, accounts, now));
     const members = windowKey ? poolMembers(provider, windowKey) : [];
     if (!members.length) {
       card.append(el("div", { class: "empty", text: windowKey ? "No active " + providerName(provider) + " account has reported this window yet."
@@ -1185,7 +1189,8 @@ textarea.sql {
       card.append(el("div", { class: "note", text: missing.map(acctName).join(", ") + (missing.length === 1 ? " has" : " have") +
         " no " + windowLabel(provider, windowKey).toLowerCase() + " limit, so " + (missing.length === 1 ? "it is" : "they are") + " not on this chart." }));
     }
-    card.append(el("div", { class: "note", text: "Each line is one account's own window, 0–100%. Plans differ in size, so 30% of one account is not 30% of another. The dashed part projects the current burn, following the routing above." }));
+    card.append(el("div", { class: "note", text: quotaOnly ? "The line is the account's own window, 0–100%. The dashed part projects the current burn."
+      : "Each line is one account's own window, 0–100%. Plans differ in size, so 30% of one account is not 30% of another. The dashed part projects the current burn, following the routing above." }));
     const tableHost = el("div", { class: "table-wrap" });
     const details = el("details", { class: "table-view" }, [el("summary", { text: "Table view" }), tableHost]);
     details.open = openTables.has(provider);
@@ -1307,9 +1312,12 @@ textarea.sql {
     else if (!a.present) { icon = "–"; text = "Removed from hub"; color = css("--muted"); }
     else if (a.next_retry_at && a.next_retry_at > now) { icon = "!"; text = "Back in " + dur(a.next_retry_at - now); color = css("--critical"); }
     else if (a.unavailable) { icon = "!"; text = "Unavailable"; color = css("--serious"); }
+    // A quota-only account whose last read failed; its meters show the last successful read.
+    else if (a.source && a.status === "error") { icon = "!"; text = "Quota not readable"; color = css("--serious"); }
     const blocked = (a.blocked_models || []).map((b) => b.model + " back in " + dur(b.until - now));
     const box = el("div", { class: "state" }, [el("span", { class: "icon", style: "color:" + color, text: icon }), el("span", { text })]);
     if (blocked.length) box.append(el("span", { class: "sub", text: " · " + blocked.join(", ") }));
+    if (a.source && a.status === "error" && a.status_message) box.append(el("span", { class: "sub", text: " · " + a.status_message }));
     return box;
   }
 

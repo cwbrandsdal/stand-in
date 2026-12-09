@@ -306,6 +306,33 @@ reset and, when the recent burn rate gets there first, when it runs out), each p
 and monthly pace against its plan price, today's totals and three costliest threads, today's waste and the
 number of open alerts.
 
+### Antigravity quota (Gemini)
+
+The hub does not route Antigravity traffic. Antigravity's terms forbid using its sign-in in other software (§6(a)),
+and Google AI Pro and Ultra moved from Gemini CLI to Antigravity on 2026-06-18. The hub can still show this quota
+by running the official Antigravity CLI. With `INSIGHTS_AGY_PATH` set, it runs `agy usage --json` (CLI v1.5.22 or
+later) every five minutes and records each model group's 5-hour and weekly windows as one quota-only account. That
+account gets burn rates, run-out projections and alerts like any other. The Gemini group uses the plain `5h` and
+`7d` keys; other groups are namespaced, such as `3p:7d` for Claude and GPT models. The quota is shared, so the
+numbers include everything that uses that Google account: the IDE and the CLI on any machine.
+
+The terms allow running the unmodified CLI headless, and `agy usage` spends no quota. The CLI keeps its own sign-in.
+The hub never reads that token, passes the CLI no secrets from `.env`, and never sends a prompt through it.
+
+Set it up once on the hub's host, as the service user:
+
+1. Install the CLI into a home of its own inside the runtime directory, for example
+   `HOME=/opt/cliproxyapi/agy bash install.sh` (the installer is `https://antigravity.google/cli/install.sh`;
+   read it first).
+2. Sign in by running `agy` with that `HOME` in a terminal. Over SSH it prints a Google sign-in URL and asks for
+   the code. Choose **Google OAuth**, leave the data-sharing box unticked, and answer **No, exit** to the folder
+   trust question. Without a desktop keyring, the token is saved to
+   `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`, readable by that user only.
+3. Set `INSIGHTS_AGY_PATH` and `INSIGHTS_AGY_HOME` in `.env` and restart the hub.
+
+If the sign-in lapses, the dashboard marks the account **Quota not readable** and gives the CLI's message. Repeat
+step 2 to sign in again.
+
 ### Backups
 
 With `INSIGHTS_BACKUP_DIR` set (`Install-Hub.ps1` adds `D:\Knowledge\70-Backups\cliproxyapi`), the hub writes a
@@ -330,6 +357,10 @@ In `.env` in the runtime directory:
 | `INSIGHTS_WASTE_IDLE_MINUTES`, `INSIGHTS_WASTE_REWRITE_TOKENS` | `5`, `20000` | Idle gap and cache write that count as a cache rewrite. |
 | `INSIGHTS_LUNA_ALERTS_URL` | | Luna's alert webhook for the hub's source (written by `Connect-HubToLuna.ps1`). |
 | `INSIGHTS_DASHBOARD_URL` | | Dashboard link attached to alerts sent to Luna. |
+| `INSIGHTS_AGY_PATH` | off | Antigravity CLI binary to read quota from (see above). |
+| `INSIGHTS_AGY_HOME` | the hub's `HOME` | `HOME` for the CLI, where its sign-in lives. |
+| `INSIGHTS_AGY_INTERVAL` | `5m` | How often to read it (at least `1m`). |
+| `INSIGHTS_AGY_LABEL`, `INSIGHTS_AGY_PLAN` | `Antigravity`, none | Account name and plan shown for it. |
 | `INSIGHTS_DB_PATH` | `data\insights.db` | Database location. |
 | `INSIGHTS_DISABLED` | | `1` turns recording off. |
 

@@ -35,5 +35,14 @@ func windowSortKey(key string) string {
 
 // windowLabel names a window key, including keys that only exist in history.
 func windowLabel(provider, key string) string {
+	if provider == agyProvider {
+		return agyWindowLabel(key)
+	}
 	return coreauth.QuotaWindowLabel(provider, key)
+}
+
+// recordsQuota reports whether the pages show quota for a provider: the providers whose responses carry quota
+// signals, plus Antigravity, read from its CLI.
+func recordsQuota(provider string) bool {
+	return coreauth.ProviderSupportsQuotaObservation(provider) || provider == agyProvider
 }
