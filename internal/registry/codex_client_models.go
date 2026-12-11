@@ -85,6 +85,8 @@ func CodexClientModelThinkingLevels(slug string) []string {
 }
 
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
+	// Add fork models before parsing so their responses-lite flags and thinking levels are indexed too.
+	data = addForkCodexClientModels(data)
 	responsesLiteMap, thinkingLevelsMap, err := parseAndValidateCodexClientModelsJSON(data)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
