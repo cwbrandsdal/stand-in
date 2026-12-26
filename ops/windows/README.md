@@ -1,4 +1,8 @@
-# Windows hub operations
+# Legacy Windows hub operations
+
+**The shared hub runs on the Luna VM.** Use [Luna hub operations](../README.md) from ProArt.
+This guide describes a separate Windows installation. Its installer, firewall rules, client provisioning,
+key rotation and scheduled task commands only affect that Windows host.
 
 Scripts that run this fork as the always-on CLIProxyAPI hub for Claude Code, Codex and T3 Code
 on a Windows machine, with every other machine on the LAN pointing at it.
@@ -34,8 +38,7 @@ Secrets live in Windows SecretStore (vault `LocalSecrets`), never in the reposit
 | `CLIProxyAPI.Hub.ClientKey.<machine>` | One client key per machine (`cpa-<machine>-<random>`); the dashboard attributes usage by `<machine>`. |
 | `Luna.Alerts.Hub.Token` | Optional. The hub's alert source token in Luna (`Connect-HubToLuna.ps1`); `Start-Hub.ps1` passes it to the hub process as `INSIGHTS_LUNA_TOKEN`. Luna keeps only its hash. |
 
-Read one when configuring a client: `Get-Secret -Name CLIProxyAPI.Hub.ClientKey.proart -Vault LocalSecrets -AsPlainText`.
-Copy them into the password manager as the authoritative copy.
+Use each machine's entry in the password manager when configuring a client. Keep key values out of terminal output.
 
 ## First-time setup
 
@@ -57,12 +60,13 @@ Copy them into the password manager as the authoritative copy.
    `PATCH /v8/management/credentials/fields` with `{"name": "<file name>", "websockets": true}`. To bench an
    account, set `"disabled": true` the same way.
 
-Check from another machine: `curl.exe -s http://192.168.1.134:8317/v1/models -H "Authorization: Bearer <client key>"`
+Check from another machine with its configured client. An authenticated request to `/v1/models`
 returns a JSON model list once accounts are signed in.
 
 ## Pointing clients at the hub (manual; review first)
 
-Use `http://127.0.0.1:8317` on the hub itself and `http://192.168.1.134:8317` elsewhere. Back up each file before editing.
+Use `http://127.0.0.1:8317` on the hub itself. Replace `<hub>` below with the server's LAN address.
+For the shared hub use the Luna address in the internal client runbook. Back up each file before editing.
 Replace `<machine>` with `r2-d2`, `proart` or `deathstar`.
 
 To add a machine later, run `Add-HubClient.ps1 -Name <machine> -Label '<Name>' -Address <ip> -CopyKey`.
@@ -81,7 +85,7 @@ command has no inner quotes on purpose, so it works whether Claude Code runs it 
 {
   "apiKeyHelper": "pwsh -NoProfile -NonInteractive -Command Get-Secret -Name CLIProxyAPI.Hub.ClientKey.<machine> -AsPlainText",
   "env": {
-    "ANTHROPIC_BASE_URL": "http://192.168.1.134:8317"
+    "ANTHROPIC_BASE_URL": "http://<hub>:8317"
   }
 }
 ```
@@ -101,7 +105,7 @@ model_provider = "cliproxy"
 
 [model_providers.cliproxy]
 name = "CLIProxyAPI hub"
-base_url = "http://192.168.1.134:8317/v1"
+base_url = "http://<hub>:8317/v1"
 wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = true
@@ -118,7 +122,7 @@ command-based auth over upstream websockets).
 
 T3 Code runs providers with the environment machine's CLI configuration. Claude follows the Claude Code
 settings above. For Codex, choose **Use existing CLI**; **Continue with ChatGPT** bypasses the hub. For pooled
-limits, use **Settings → Providers → Usage providers → Add hub** with `http://192.168.1.134:8317` and the
+limits, use **Settings → Providers → Usage providers → Add hub** with `http://<hub>:8317` and the
 management key.
 
 The hub treats T3 Code (`native-entrypoints: ["t3-code"]` under `upstream.claude.header-defaults`) as native
@@ -212,13 +216,13 @@ key). Prices start from a built-in table and refresh daily from LiteLLM's public
 The dashboard asks for an access key and keeps it in the browser's local storage. Two keys work:
 
 - The **viewer key** (`CLIProxyAPI.Hub.InsightsViewerKey`) opens only the insights endpoints
-  (`/v8/management/insights/*`). Use it on phones and anywhere outside R2-D2; the page then shows
+  (`/v8/management/insights/*`). Use it on phones and other read-only clients. The page then shows
   "read-only key" and hides the Management link.
 - The **management key** also works, but it controls the whole hub, so keep it to trusted computers. Only it
   can change alert settings and plan prices, run a backup, send a test alert to Luna or use the SQL console; the hub
   answers 403 to the viewer key for those.
 
-To copy a key on R2-D2 without displaying it:
+To copy a key on a Windows hub without displaying it:
 `Get-Secret -Name CLIProxyAPI.Hub.InsightsViewerKey -Vault LocalSecrets -AsPlainText | Set-Clipboard`.
 To rotate the viewer key, remove that secret (`Remove-Secret -Name CLIProxyAPI.Hub.InsightsViewerKey -Vault LocalSecrets`)
 and run `Install-Hub.ps1`, which creates a new one, updates the hash in `.env` and restarts the hub.
@@ -289,7 +293,7 @@ apply. Large first cache writes and account moves are not sent: Luna's brief rea
 If Luna is unreachable, the hub retries every minute for 24 hours. Which groups go to Luna (both by default) is
 on the dashboard under **Data and settings**, with **Send test alert to Luna**.
 
-Connect the hub to Luna once, on R2-D2:
+For the old setup with Core and the hub on the same Windows host, the connection command was
 
 ```powershell
 pwsh -File D:\Github\stand-in\ops\windows\Connect-HubToLuna.ps1
@@ -371,6 +375,6 @@ In `.env` in the runtime directory:
 - Update after pulling or changing code: `pwsh -File ops\windows\Install-Hub.ps1`. It rebuilds, swaps the binary and restarts.
 - Restart: `Stop-ScheduledTask 'CLIProxyAPI Hub'; Start-ScheduledTask 'CLIProxyAPI Hub'`. The supervisor stops any leftover server first.
 - Stop completely: `Stop-ScheduledTask 'CLIProxyAPI Hub'; Get-Process cli-proxy-api | Stop-Process`. Stopping only the task leaves the server running.
-- The task starts at logon, so the hub runs only while the user is signed in (the same model as Luna).
+- The Windows task starts at logon. The production systemd service on Luna runs independently of user sign-in.
 - Codex `token_invalidated` (401): sign that account in again with `-codex-login`.
 - With a single account per provider, a limit hit has nowhere to fail over.
