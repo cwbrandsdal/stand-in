@@ -1,0 +1,2 @@
+# The translator preserves raw JSON from these fixtures for byte-for-byte comparisons.
+/internal/translator/claude/openai/responses/testdata/tool_search_disabled/*.json text eol=lf

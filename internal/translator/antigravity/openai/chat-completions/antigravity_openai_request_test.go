@@ -1,12 +1,15 @@
 package chat_completions
 
 import (
+	"io"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestConvertOpenAIRequestToAntigravitySkipsEmptyTextPartsWithoutNulls(t *testing.T) {
@@ -1649,5 +1652,142 @@ func TestConvertOpenAIRequestToAntigravityMapsStopSequences(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConvertOpenAIRequestToAntigravity_AnthropicAliasesSanitizeUnsignedReasoning(t *testing.T) {
+	models := []string{
+		"claude-opus-5-5-high",
+		"fable-5",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom",
+		"anthropic/custom-gpt",
+	}
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"messages": [
+					{"role": "user", "content": "hi"},
+					{"role": "assistant", "reasoning_content": "secret thought", "content": "hello"},
+					{"role": "user", "content": "continue"}
+				]
+			}`)
+			out, errConvert := ConvertOpenAIRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertOpenAIRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 1 {
+				t.Fatalf("model %q: expected unsigned reasoning_content thought part to be stripped leaving 1 part, got %d: %s", model, len(parts), string(out))
+			}
+			if parts[0].Get("thought").Bool() || parts[0].Get("text").String() != "hello" {
+				t.Fatalf("model %q: expected only plain text hello, got: %s", model, parts[0].Raw)
+			}
+		})
+	}
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "provider:opus-4-6",
+			"messages": [
+				{"role": "user", "content": "hi"},
+				{"role": "assistant", "reasoning_content": "secret thought", "content": "hello"},
+				{"role": "user", "content": "continue"}
+			]
+		}`)
+		out, errConvert := ConvertOpenAIRequestToAntigravity("provider:opus-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToAntigravity(provider:opus-4-6) error = %v", errConvert)
+		}
+		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+		if len(parts) != 2 || !parts[0].Get("thought").Bool() {
+			t.Fatalf("expected provider:opus-4-6 to follow non-Claude branch matching executor, got: %s", string(out))
+		}
+	})
+}
+
+func TestConvertOpenAIRequestToAntigravity_ParallelToolCallsOnlyFirstGetsBypass(t *testing.T) {
+	inputJSON := []byte(`{
+		"model": "gemini-4-helium",
+		"messages": [
+			{"role": "user", "content": "run tools"},
+			{
+				"role": "assistant",
+				"reasoning_content": "plan",
+				"content": "calling tools",
+				"tool_calls": [
+					{"id": "skip_non_fn", "type": "custom", "function": {"name": "ignored", "arguments": "{}"}},
+					{"id": "call_1", "type": "function", "function": {"name": "tool_a", "arguments": "{\"k\":1}"}},
+					{"id": "call_2", "type": "function", "function": {"name": "tool_b", "arguments": "{\"k\":2}"}},
+					{"id": "call_3", "type": "function", "function": {"name": "tool_c", "arguments": "{\"k\":3}"}}
+				]
+			},
+			{"role": "tool", "tool_call_id": "call_1", "content": "r1"},
+			{"role": "tool", "tool_call_id": "call_2", "content": "r2"},
+			{"role": "tool", "tool_call_id": "call_3", "content": "r3"},
+			{
+				"role": "assistant",
+				"tool_calls": [
+					{"id": "call_4", "type": "function", "function": {"name": "tool_d", "arguments": "{}"}},
+					{"id": "call_5", "type": "function", "function": {"name": "tool_e", "arguments": "{}"}}
+				]
+			},
+			{"role": "tool", "tool_call_id": "call_4", "content": "r4"},
+			{"role": "tool", "tool_call_id": "call_5", "content": "r5"}
+		]
+	}`)
+
+	out, errConvert := ConvertOpenAIRequestToAntigravity("gemini-4-helium", inputJSON, true)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIRequestToAntigravity error: %v", errConvert)
+	}
+
+	turn1Parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+	if len(turn1Parts) != 5 {
+		t.Fatalf("turn1 parts = %d, want 5; output=%s", len(turn1Parts), out)
+	}
+	if got := turn1Parts[2].Get("thoughtSignature").String(); got != antigravityFunctionThoughtSignature {
+		t.Fatalf("turn1 first functionCall thoughtSignature = %q, want %q; output=%s", got, antigravityFunctionThoughtSignature, out)
+	}
+	if turn1Parts[3].Get("thoughtSignature").Exists() {
+		t.Fatalf("turn1 second sibling functionCall must not have thoughtSignature; output=%s", out)
+	}
+	if turn1Parts[4].Get("thoughtSignature").Exists() {
+		t.Fatalf("turn1 third sibling functionCall must not have thoughtSignature; output=%s", out)
+	}
+
+	turn2Parts := ojson.GetBytesNoCopy(out, "request.contents.3.parts").Array()
+	if len(turn2Parts) != 2 {
+		t.Fatalf("turn2 parts = %d, want 2; output=%s", len(turn2Parts), out)
+	}
+	if got := turn2Parts[0].Get("thoughtSignature").String(); got != antigravityFunctionThoughtSignature {
+		t.Fatalf("turn2 first functionCall thoughtSignature = %q, want %q; output=%s", got, antigravityFunctionThoughtSignature, out)
+	}
+	if turn2Parts[1].Get("thoughtSignature").Exists() {
+		t.Fatalf("turn2 sibling functionCall must not have thoughtSignature; output=%s", out)
+	}
+
+	logger := log.StandardLogger()
+	oldLevel := logger.GetLevel()
+	oldHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	oldOutput := logger.Out
+	logger.SetLevel(log.DebugLevel)
+	logger.SetOutput(io.Discard)
+	hook := logtest.NewLocal(logger)
+	t.Cleanup(func() {
+		logger.SetLevel(oldLevel)
+		logger.ReplaceHooks(oldHooks)
+		logger.SetOutput(oldOutput)
+	})
+
+	_ = signature.SanitizeNonVertexGeminiRequestThoughtSignatures(out, "request.contents")
+	if entries := hook.AllEntries(); len(entries) != 0 {
+		t.Fatalf("expected zero sanitizer debug logs on freshly translated parallel tool calls, got %d: %v", len(entries), entries[0].Message)
+	}
+	if errValidate := signature.ValidateGeminiThoughtSignatures(out, signature.GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); errValidate != nil {
+		t.Fatalf("ValidateGeminiThoughtSignatures failed: %v; output=%s", errValidate, out)
 	}
 }

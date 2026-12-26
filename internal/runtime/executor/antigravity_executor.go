@@ -35,16 +35,14 @@ import (
 )
 
 const (
-	antigravityBaseURLDaily                = "https://daily-cloudcode-pa.googleapis.com"
-	antigravitySandboxBaseURLDaily         = "https://daily-cloudcode-pa.sandbox.googleapis.com"
-	antigravityBaseURLProd                 = "https://cloudcode-pa.googleapis.com"
-	antigravityCountTokensPath             = "/v1internal:countTokens"
-	antigravityStreamPath                  = "/v1internal:streamGenerateContent"
-	antigravityGeneratePath                = "/v1internal:generateContent"
-	antigravityClientID                    = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-	antigravityClientSecret                = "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"
+	antigravityBaseURLDaily    = antigravity.DailyAPIEndpoint
+	antigravityBaseURLProd     = antigravity.APIEndpoint
+	antigravityCountTokensPath = "/v1internal:countTokens"
+	antigravityStreamPath      = "/v1internal:streamGenerateContent"
+	antigravityGeneratePath    = "/v1internal:generateContent"
+
 	antigravityAuthType                    = "antigravity"
-	antigravityRequestTokenSafetyWindow    = 5 * time.Minute
+	antigravityRequestTokenSafetyWindow    = cliproxyauth.AntigravityRequestTokenSafetyWindow
 	antigravityCreditsHintRefreshInterval  = cliproxyauth.AntigravityCreditsHintRefreshInterval
 	antigravityCreditsHintRefreshTimeout   = 5 * time.Second
 	antigravityShortQuotaCooldownThreshold = 5 * time.Minute
@@ -496,15 +494,11 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 	// The refresh token is preferred over the access token because it stays stable
 	// across access-token rotation. Refresh requests also run before any access token
 	// exists, so this keeps their connection in the same credential pool.
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, key)); refresh != "" {
-			return antigravityCredentialScope("refresh:", refresh)
-		}
+	if refresh := helps.AuthMetadataRefreshToken(auth.Metadata); refresh != "" {
+		return antigravityCredentialScope("refresh:", refresh)
 	}
-	for _, key := range []string{"access_token", "accessToken"} {
-		if access := strings.TrimSpace(metaStringValue(auth.Metadata, key)); access != "" {
-			return antigravityCredentialScope("token:", access)
-		}
+	if access := helps.AuthMetadataAccessToken(auth.Metadata); access != "" {
+		return antigravityCredentialScope("token:", access)
 	}
 	return ""
 }
@@ -515,6 +509,39 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 func antigravityCredentialScope(prefix, secret string) string {
 	digest := sha256.Sum256([]byte(secret))
 	return prefix + hex.EncodeToString(digest[:8])
+}
+
+// NewAntigravityProbeClient returns a borrowed, credential-scoped discovery client.
+// A nil result leaves discovery on its original isolated transport.
+func NewAntigravityProbeClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) *http.Client {
+	if cfg == nil || auth == nil || strings.TrimSpace(auth.ID) == "" || !cfg.Antigravity.ConnectionPool.ShareWithProbes || resolveAntigravityPoolSettings(cfg).shortMode {
+		return nil
+	}
+	// Preserve the inference transport provider, but never an execution-scoped proxy override.
+	ctx = cliproxyexecutor.WithoutRequestProxyURL(ctx)
+	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" && antigravityProxiedHTTP11Transport(auth, proxyURL, cfg) == nil {
+		return nil
+	}
+	return newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
+}
+
+// newAntigravityTurnClient owns only the optional turn-local pool. Borrowed pools
+// and caller-provided custom round trippers are never closed by this request.
+func newAntigravityTurnClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
+	client := newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
+	cleanup := func() {}
+	if cfg != nil && cfg.Antigravity.ConnectionPool.ReuseWithinTurn && resolveAntigravityPoolSettings(cfg).shortMode {
+		if base, ok := client.Transport.(*http.Transport); ok && base != nil && !base.DisableKeepAlives {
+			tr := base.Clone()
+			tr.MaxIdleConnsPerHost = 1
+			client.Transport = tr
+			cleanup = tr.CloseIdleConnections
+		}
+	}
+	if cfg != nil && cfg.Antigravity.GzipRequestMinBytes != nil && *cfg.Antigravity.GzipRequestMinBytes >= 0 {
+		client.Transport = helps.AntigravityGzipTransport{Base: client.Transport, MinBytes: *cfg.Antigravity.GzipRequestMinBytes}
+	}
+	return httptransport.Decorate(ctx, client), cleanup
 }
 
 // newAntigravityHTTPClient creates an HTTP client specifically for Antigravity,
@@ -606,7 +633,11 @@ func recordAntigravityResponseThoughtSignatures(ctx context.Context, auth *clipr
 }
 
 func validateAntigravityRequestSignatureOwnership(ctx context.Context, doc *ojson.Doc) error {
-	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+	return validateAntigravityRequestSignatureOwnershipForModel(ctx, doc, "")
+}
+
+func validateAntigravityRequestSignatureOwnershipForModel(ctx context.Context, doc *ojson.Doc, modelName string) error {
+	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, modelName) {
 		if errContext := ctx.Err(); errContext != nil {
 			return errContext
 		}
@@ -626,10 +657,14 @@ func scrubAntigravityThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, a
 }
 
 func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.Doc) {
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(context.Background(), modelName, doc)
+}
+
+func sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx context.Context, modelName string, doc *ojson.Doc) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return
 	}
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "request.contents")
+	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "request.contents")
 	normalizeAntigravityGeminiFunctionResponseRolesDoc(doc)
 }
 
@@ -749,13 +784,16 @@ func normalizeAntigravityGeminiFunctionResponseRoles(rawJSON []byte) []byte {
 		hasOtherPart := false
 		parts.ForEach(func(_, part ojson.Result) bool {
 			partCount++
-			switch {
-			case part.Get("functionCall").Exists():
-				calls = append(calls, functionRef{id: part.Get("functionCall.id").String(), name: part.Get("functionCall.name").String()})
-			case part.Get("functionResponse").Exists():
-				responses = append(responses, functionRef{id: part.Get("functionResponse.id").String(), name: part.Get("functionResponse.name").String()})
+			fc, hasFC := antigravityPartFunctionCall(part)
+			fr, _, hasFR := antigravityPartFunctionResponse(part)
+			if hasFC {
+				calls = append(calls, functionRef{id: fc.Get("id").String(), name: fc.Get("name").String()})
+			}
+			if hasFR {
+				responses = append(responses, functionRef{id: fr.Get("id").String(), name: fr.Get("name").String()})
 				responseParts = append(responseParts, json.RawMessage(part.Raw))
-			default:
+			}
+			if !hasFC && !hasFR {
 				hasOtherPart = true
 				otherParts = append(otherParts, json.RawMessage(part.Raw))
 			}
@@ -911,8 +949,7 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			return true
 		}
 		parts.ForEach(func(_, part ojson.Result) bool {
-			fc := part.Get("functionCall")
-			if fc.Exists() {
+			if fc, hasFC := antigravityPartFunctionCall(part); hasFC {
 				id := strings.TrimSpace(fc.Get("id").String())
 				name := strings.TrimSpace(fc.Get("name").String())
 				if id != "" && name != "" && name != "unknown" {
@@ -935,8 +972,8 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			return true
 		}
 		parts.ForEach(func(partIdx, part ojson.Result) bool {
-			fr := part.Get("functionResponse")
-			if !fr.Exists() {
+			fr, frKey, hasFR := antigravityPartFunctionResponse(part)
+			if !hasFR {
 				return true
 			}
 			id := strings.TrimSpace(fr.Get("id").String())
@@ -948,10 +985,11 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			if !ok {
 				return true
 			}
-			updatedPart, errSet := ojson.SetBytes([]byte(part.Raw), "functionResponse.name", realName)
-			if errSet != nil {
+			partDoc := ojson.NewDoc([]byte(part.Raw))
+			if errSet := partDoc.Set(frKey+".name", realName); errSet != nil {
 				return true
 			}
+			updatedPart := partDoc.Bytes()
 			start := part.Index
 			end := start + len(part.Raw)
 			if start < 0 || end < start || end > len(rawJSON) || !bytes.Equal(rawJSON[start:end], []byte(part.Raw)) {
@@ -1106,6 +1144,19 @@ func logAntigravitySignatureStrip(before, after int, stage, reason string) {
 // Identifier returns the executor identifier.
 func (e *AntigravityExecutor) Identifier() string { return antigravityAuthType }
 
+// SupportsAntigravityCrossAccountSignatureScrubbing reports that AntigravityExecutor
+// scrubs foreign thought signatures and enforces post-finalize signature ownership
+// before sending requests upstream.
+func (*AntigravityExecutor) SupportsAntigravityCrossAccountSignatureScrubbing() bool {
+	return true
+}
+
+// ReportsAntigravityBusinessAttempt reports that AntigravityExecutor explicitly
+// records business upstream execution attempts at the HTTP dispatch boundary.
+func (*AntigravityExecutor) ReportsAntigravityBusinessAttempt() bool {
+	return true
+}
+
 // PrepareRequest injects Antigravity credentials into the outgoing HTTP request.
 func (e *AntigravityExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	_, errPrepare := e.prepareRequestWithAuth(req, auth)
@@ -1175,9 +1226,15 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	}
 
 	// Content-Length is managed automatically by Go's http.Client from the Body
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 
 	if httpReq.URL != nil {
+		if auth != nil &&
+			strings.EqualFold(httpReq.URL.Scheme, "https") &&
+			antigravity.IsCloudCodeV1InternalHost(httpReq.URL.Hostname()) &&
+			strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
+			antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+		}
 		if host := strings.TrimSpace(httpReq.URL.Host); host != "" {
 			httpReq.Host = host
 		}
@@ -1192,7 +1249,11 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	}
 	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
-	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
+	httpClient := newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), e.cfg, auth, 0)
+	if e.cfg != nil && e.cfg.Antigravity.GzipRequestMinBytes != nil && *e.cfg.Antigravity.GzipRequestMinBytes >= 0 {
+		httpClient.Transport = helps.AntigravityGzipTransport{Base: httpClient.Transport, MinBytes: *e.cfg.Antigravity.GzipRequestMinBytes}
+	}
+	httpClient = helps.WithAntigravityHTTPClientTrace(httptransport.Decorate(ctx, httpClient), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 	return httpClient.Do(httpReq)
