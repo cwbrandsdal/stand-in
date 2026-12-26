@@ -119,6 +119,9 @@ func TestPriceTableCost(t *testing.T) {
 	if embedded := currentPrices(); embedded == nil || embedded.lookup("claude-opus-5-5") == nil || embedded.lookup("gpt-6.1-sol") == nil {
 		t.Error("embedded prices miss the models in use")
 	}
+	if got, ok := currentPrices().costUSD("claude-opus-5-6", "", 1000, 10000, 2000, 500); !ok || !near(got, 0.026) {
+		t.Errorf("embedded Opus 5.6 cost = %v, %v, want 0.026", got, ok)
+	}
 }
 
 func TestMigrateClassifiesOldFailures(t *testing.T) {

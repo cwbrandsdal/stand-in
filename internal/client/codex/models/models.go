@@ -37,14 +37,15 @@ var (
 )
 
 var codexClientAllowedReasoningLevels = map[string]struct{}{
-	"none":    {},
-	"minimal": {},
-	"low":     {},
-	"medium":  {},
-	"high":    {},
-	"xhigh":   {},
-	"max":     {},
-	"ultra":   {},
+	"none":       {},
+	"minimal":    {},
+	"low":        {},
+	"medium":     {},
+	"high":       {},
+	"xhigh":      {},
+	"max":        {},
+	"ultra":      {},
+	"persistent": {},
 }
 
 var codexClientLegacyAllowedReasoningLevels = map[string]struct{}{
@@ -148,7 +149,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			applyCodexClientProviderCapabilities(entry, id, providersForModel)
 			applyCodexClientSearchToolSupport(entry, id, true, searchToolProvidersForModel, toolSearchCapabilityForModel)
 			applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
-			sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+			sanitizeCodexClientReasoningMetadata(entry, clientVersion, id == "gpt-6.3-astra" && isPureCodexProvider(id, providersForModel))
 			applyCodexClientVisibilityOverride(entry, id)
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
@@ -164,7 +165,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
-		sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+		sanitizeCodexClientReasoningMetadata(entry, clientVersion, false)
 		applyCodexClientVisibilityOverride(entry, id)
 		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
@@ -866,7 +867,7 @@ func applyCodexClientThinkingMetadata(entry map[string]any, thinking *registry.T
 	entry["default_reasoning_level"] = defaultLevel
 }
 
-func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion string) {
+func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion string, addPersistent bool) {
 	rawLevels, ok := entry["supported_reasoning_levels"].([]any)
 	if !ok {
 		return
@@ -889,6 +890,12 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 		allowedDefaults[level] = struct{}{}
 	}
 
+	// The fork's Astra 6.3 template inherits 6.2's efforts until the catalog catches up.
+	if _, present := allowedDefaults["persistent"]; !present && addPersistent &&
+		len(levels) > 0 && normalizeCodexClientReasoningLevel("persistent", clientVersion) != "" {
+		levels = append(levels, map[string]any{"effort": "persistent", "description": "Keep working on long-running tasks"})
+	}
+
 	if len(levels) == 0 {
 		entry["supported_reasoning_levels"] = levels
 		delete(entry, "default_reasoning_level")
@@ -906,6 +913,11 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 
 func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) string {
 	level := strings.ToLower(strings.TrimSpace(rawLevel))
+	if level == "persistent" {
+		if cmp, ok := compareDottedVersions(clientVersion, "0.177.0"); !ok || cmp < 0 {
+			return ""
+		}
+	}
 	if !supportsExtendedReasoningLevels(clientVersion) {
 		if _, ok := codexClientLegacyAllowedReasoningLevels[level]; !ok {
 			return ""

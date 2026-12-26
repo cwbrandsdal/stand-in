@@ -312,6 +312,34 @@ func TestCodexClientModelsResponse_ClaudeSearchToolNeedsCapability(t *testing.T)
 	})
 }
 
+func TestAstraPersistentReasoningPicker(t *testing.T) {
+	for _, tc := range []struct {
+		id, version string
+		want        int
+	}{
+		{"gpt-6.3-astra", "0.177.1", 1},
+		{"gpt-6.3-astra", "0.177.0", 1},
+		{"gpt-6.3-astra", "0.176.0", 0},
+		{"gpt-6.3-astra", "", 0},
+		{"gpt-6.2-astra", "0.177.1", 0},
+	} {
+		resp := BuildResponseForClient([]map[string]any{{"id": tc.id}}, nil, false, tc.version)
+		entry := resp["models"].([]map[string]any)[0]
+		if tc.want == 1 {
+			sanitizeCodexClientReasoningMetadata(entry, tc.version, true)
+		}
+		count := 0
+		for _, raw := range entry["supported_reasoning_levels"].([]any) {
+			if raw.(map[string]any)["effort"] == "persistent" {
+				count++
+			}
+		}
+		if count != tc.want || entry["default_reasoning_level"] == "persistent" {
+			t.Errorf("%s client %s: persistent count %d, default %v", tc.id, tc.version, count, entry["default_reasoning_level"])
+		}
+	}
+}
+
 func TestCodexClientModelsResponse_PreservesUltraReasoningEffort(t *testing.T) {
 	resp := BuildResponse([]map[string]any{{"id": "gpt-5.6-sol"}}, nil, false)
 	models, ok := resp["models"].([]map[string]any)
@@ -685,7 +713,7 @@ func TestSanitizeCodexClientReasoningMetadataPreservesEmptyArray(t *testing.T) {
 				"supported_reasoning_levels": tt.levels,
 				"default_reasoning_level":    "max",
 			}
-			sanitizeCodexClientReasoningMetadata(entry, tt.version)
+			sanitizeCodexClientReasoningMetadata(entry, tt.version, false)
 
 			encodedEntry, errMarshal := json.Marshal(entry)
 			if errMarshal != nil {

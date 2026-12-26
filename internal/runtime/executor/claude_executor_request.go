@@ -315,11 +315,14 @@ func claudeCanonicalModel(model string) string {
 	return model
 }
 
-// claudeModelHasPerTurnEffort reports models whose 2.1.321 catalog capability
-// per_turn_effort puts per-turn-control-2026-07-01 on every first-party request.
 func isClaudeOpus55Model(model string) bool {
 	model = claudeCanonicalModel(model)
 	return model == "claude-opus-5-5" || strings.HasPrefix(model, "claude-opus-5-5[")
+}
+
+func isClaudeOpus56Model(model string) bool {
+	model = claudeCanonicalModel(model)
+	return model == "claude-opus-5-6" || strings.HasPrefix(model, "claude-opus-5-6[")
 }
 
 func isClaudeSonnet55Model(model string) bool {
@@ -363,19 +366,19 @@ func isClaudeFable51OnlyModel(model string) bool {
 // prefix fails binding validation unless the request opts into dropping them.
 // See https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
 func isClaudePreservedThinkingModel(model string) bool {
-	return isClaudeOpus55Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
+	return isClaudeOpus55Model(model) || isClaudeOpus56Model(model) || isClaudeSonnet55Model(model) ||
+		isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
 }
 
 // claudeThinkingTypeAcceptsBlockBinding reports whether the body's thinking
-// mode may carry block_binding on this model. Haiku 5.5 and Sonnet 5.5 accept
-// it only with adaptive thinking (disabled/between_tools return 400); the
-// other preserved-thinking models also accept manual enabled thinking.
+// mode may carry block_binding on this model. Opus 5.6, Haiku 5.5 and Sonnet
+// 5.5 accept it only with adaptive thinking.
 func claudeThinkingTypeAcceptsBlockBinding(model, thinkingType string) bool {
 	switch strings.ToLower(strings.TrimSpace(thinkingType)) {
 	case "adaptive":
 		return true
 	case "enabled":
-		return !isClaudeHaiku55Model(model) && !isClaudeSonnet55Model(model)
+		return !isClaudeOpus56Model(model) && !isClaudeHaiku55Model(model) && !isClaudeSonnet55Model(model)
 	default:
 		return false
 	}
@@ -505,6 +508,8 @@ func applyClaudeCloakThinkingDisplayDoc(doc *ojson.Doc, callerOwned bool) bool {
 	return doc.Set("thinking.display", "updates") == nil
 }
 
+// claudeModelHasPerTurnEffort reports models whose 2.1.321 catalog capability
+// per_turn_effort puts per-turn-control-2026-07-01 on every first-party request.
 func claudeModelHasPerTurnEffort(model string) bool {
 	return isClaudeOpus55Model(model) ||
 		strings.HasPrefix(claudeCanonicalModel(model), "claude-fable-5-1") ||

@@ -10987,7 +10987,7 @@ func runClaudeExecutorCapture(t *testing.T, cfg *config.Config, cloakMode string
 }
 
 func TestClaudeExecutor_PreservedThinkingReplayInjectsDropBlock(t *testing.T) {
-	for _, model := range []string{"claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2", "claude-fable-5-2[1m]"} {
+	for _, model := range []string{"claude-haiku-5-5", "claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-6[1m]", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2", "claude-fable-5-2[1m]"} {
 		t.Run(model, func(t *testing.T) {
 			seenBody, seenHeaders := runClaudeExecutorCapture(t, nil, "", false, model, preservedThinkingReplayPayload(model))
 			if got := ojson.GetBytes(seenBody, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
@@ -11127,15 +11127,17 @@ func TestClaudeExecutor_PreservedThinkingInjectionKeepsCallerError(t *testing.T)
 }
 
 func TestClaudeExecutor_PayloadOverrideWinsOverPreservedThinkingInjection(t *testing.T) {
-	cfg := &config.Config{Payload: config.PayloadConfig{
-		Override: []config.PayloadRule{{
-			Models: []config.PayloadModelRule{{Name: "claude-haiku-5-5"}},
-			Params: map[string]any{"thinking.block_binding.prefix_mismatch_behavior": "error"},
-		}},
-	}}
-	seenBody, _ := runClaudeExecutorCapture(t, cfg, "", false, "claude-haiku-5-5", preservedThinkingReplayPayload("claude-haiku-5-5"))
-	if got := ojson.GetBytes(seenBody, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "error" {
-		t.Fatalf("payload override must be the final barrier, got %q; body=%s", got, seenBody)
+	for _, model := range []string{"claude-haiku-5-5", "claude-opus-5-6"} {
+		cfg := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: model}},
+				Params: map[string]any{"thinking.block_binding.prefix_mismatch_behavior": "error"},
+			}},
+		}}
+		seenBody, _ := runClaudeExecutorCapture(t, cfg, "", false, model, preservedThinkingReplayPayload(model))
+		if got := ojson.GetBytes(seenBody, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "error" {
+			t.Fatalf("%s: payload override must be the final barrier, got %q; body=%s", model, got, seenBody)
+		}
 	}
 }
 

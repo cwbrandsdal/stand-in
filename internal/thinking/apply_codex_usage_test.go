@@ -176,6 +176,18 @@ func TestExtractCodexReasoningEffortWithConfigurationUpdateTargetRouting(t *test
 	}
 }
 
+func TestCodexPersistentReasoning(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	body := []byte(`{"reasoning":{"effort":"disabled","context":"all_turns"},"input":[]}`)
+	for _, updates := range []bool{false, true} {
+		info := &registry.ModelInfo{ID: model, SupportConfigurationUpdate: updates, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max", "ultra"}}}
+		got, err := thinking.ApplyThinkingWithModelInfo(body, body, model, "openai-response", "codex", "codex", info)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Errorf("updates=%v: got %s, err %v", updates, got, err)
+		}
+	}
+}
+
 func TestApplyConfigurationUpdateRouting(t *testing.T) {
 	const model = "configured-responses"
 	tests := []struct {

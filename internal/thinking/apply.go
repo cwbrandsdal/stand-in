@@ -2,6 +2,7 @@
 package thinking
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -324,6 +325,16 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		levelSupport.Min, levelSupport.Max = 0, 0
 		levelModel.Thinking = &levelSupport
 		modelInfo = &levelModel
+	}
+	// Codex sends Persistent as a wire-only effort paired with all-turn context.
+	// Keep it out of the ranked efforts and never mutate shared registry metadata.
+	if providerFormat == "codex" && isResponsesFormat(fromFormat) && baseModel == "gpt-6.3-astra" &&
+		modelInfo != nil && modelInfo.Thinking != nil && len(modelInfo.Thinking.Levels) > 0 &&
+		doc.Get("reasoning.effort").String() == "disabled" && doc.Get("reasoning.context").String() == "all_turns" {
+		local, support := *modelInfo, *modelInfo.Thinking
+		support.Levels = append(slices.Clip(support.Levels), "disabled")
+		local.Thinking = &support
+		modelInfo = &local
 	}
 	if nativeResponses {
 		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model))

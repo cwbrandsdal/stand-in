@@ -10,12 +10,9 @@ import (
 
 // Fork-only model additions.
 //
-// OpenAI can ship Codex models before the router-for-me/models catalogs list them, and the proxy
-// routes only models its catalog knows. Each entry here clones an existing model's definition under
-// a new ID, both in the routing catalog (models.json) and in the Codex client catalog
-// (codex_client_models.json). A clone is added only when the catalog lacks the ID and has the base
-// model, so the upstream definition wins as soon as it is published. Remove an entry once upstream
-// lists the model.
+// Providers can ship models before the router-for-me/models catalogs list them. Clone a
+// definition only in sections that have the base model and lack the new ID. Upstream
+// definitions take precedence on refresh. Remove each entry once upstream lists it.
 type forkModel struct {
 	ID string
 	// Base is the existing model whose definition is copied.
@@ -30,7 +27,17 @@ type forkModel struct {
 	Created time.Time
 }
 
-var forkModels = []forkModel{
+var forkClaudeModels = []forkModel{
+	{
+		ID:          "claude-opus-5-6",
+		Base:        "claude-opus-5-5",
+		DisplayName: "Claude Opus 5.6",
+		Description: "For long-running agentic coding and knowledge work",
+		Created:     time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC),
+	},
+}
+
+var forkCodexModels = []forkModel{
 	{
 		ID:                "gpt-6.3-astra",
 		Base:              "gpt-6.2-astra",
@@ -42,18 +49,19 @@ var forkModels = []forkModel{
 	},
 }
 
-// addForkModels inserts missing fork models into every Codex section that has their base model.
+// addForkModels inserts missing models into their provider's routing sections.
 // Each clone goes directly before its base so it sorts first among equals.
 func addForkModels(data *staticModelsJSON) {
 	if data == nil {
 		return
 	}
+	data.Claude = addForkModelsToSection(data.Claude, forkClaudeModels)
 	for _, section := range []*[]*ModelInfo{&data.CodexFree, &data.CodexTeam, &data.CodexPlus, &data.CodexPro} {
-		*section = addForkModelsToSection(*section)
+		*section = addForkModelsToSection(*section, forkCodexModels)
 	}
 }
 
-func addForkModelsToSection(models []*ModelInfo) []*ModelInfo {
+func addForkModelsToSection(models []*ModelInfo, additions []forkModel) []*ModelInfo {
 	present := make(map[string]struct{}, len(models))
 	for _, model := range models {
 		if model != nil {
@@ -61,7 +69,7 @@ func addForkModelsToSection(models []*ModelInfo) []*ModelInfo {
 		}
 	}
 	clonesByBase := make(map[string][]*ModelInfo)
-	for _, fork := range forkModels {
+	for _, fork := range additions {
 		if _, exists := present[fork.ID]; exists {
 			continue
 		}
@@ -102,7 +110,7 @@ func addForkCodexClientModels(data []byte) []byte {
 	}
 
 	clonesByBase := make(map[string][]string)
-	for _, fork := range forkModels {
+	for _, fork := range forkCodexModels {
 		if _, exists := present[fork.ID]; exists {
 			continue
 		}
