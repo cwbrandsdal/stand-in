@@ -277,6 +277,12 @@ $r.rows | Sort-Object total_tokens -Descending |
 $r.reuse
 $r.storage
 
+# Is usage concentrated in long sessions? Which prompt sizes have high latency?
+(./ops/Get-ArchiveReport.ps1 -By SessionSize).rows |
+    Format-Table bucket_name, known_sessions, turns_with_execution, total_tokens
+(./ops/Get-ArchiveReport.ps1 -By InputSize).rows |
+    Format-Table bucket_name, executions, cache_read_pct, ttft_samples, p95_ttft_ms
+
 # Fixed start inclusive and end exclusive. Include UTC offsets.
 $hours = ./ops/Get-ArchiveReport.ps1 -By Hour -From '2026-12-27T14:00:00+01:00' -Until '2026-12-27T20:00:00+01:00'
 $hours.rows | Where-Object { $_.failures -gt 0 -or $_.matched -ne $_.executions }
@@ -296,8 +302,9 @@ $baseline = (./ops/Get-ArchiveReport.ps1 -ArchiveOnly).storage.last_block
 (./ops/Get-ArchiveReport.ps1 -History).rows
 ```
 
-Choose `-By Model`, `Provider`, `Transport`, `Outcome`, `Day`, `Hour` or
-`All`. Use `-ArchiveOnly` to skip Insights. Time groups use Europe/Oslo,
+Choose `-By Model`, `Provider`, `Transport`, `Outcome`, `SessionSize`,
+`InputSize`, `Day`, `Hour` or `All`. Use `-ArchiveOnly` to skip Insights.
+Time groups use Europe/Oslo,
 with offsets for repeated hours. Empty periods have no rows. The default
 live interval is a rolling day. Use up to 31 days per call. Historical
 reports default to all imported threads. For regular use select completed
@@ -309,6 +316,11 @@ intervals and allow a few minutes for the two asynchronous writers to settle.
   request time. A turn may have zero or multiple executions and cross an
   interval boundary. Do not sum per-hour distinct sessions or average rates.
   Use `-By All` for the weighted total or the overall percentile.
+  Session size counts distinct turns with at least one execution in the
+  selected interval. Retries do not lengthen the session. Sessionless
+  attempts have their own group. Input size groups attempts by reported
+  input tokens, including cache reads. The upper limits for the first
+  three groups are 8,000, 32,000 and 128,000 tokens, inclusive.
 - **Usage.** Sum reported totals once per execution. Reasoning is already
   included in output for providers that report it as a subset. Unknown usage
   counts separately. An all-unknown group has null tokens. Cache percentage

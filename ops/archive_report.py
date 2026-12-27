@@ -20,6 +20,12 @@ GROUPS = {
     "day": "bucket(e.requested_us)",
     "transport": "t.transport",
     "outcome": "e.outcome",
+    "sessionsize": """CASE WHEN t.session_id IS NULL THEN 'Unknown session'
+        WHEN s.turns<=10 THEN '1–10' WHEN s.turns<=100 THEN '11–100'
+        WHEN s.turns<=500 THEN '101–500' ELSE '501+' END""",
+    "inputsize": """CASE WHEN e.input_tokens IS NULL THEN 'Unknown input'
+        WHEN e.input_tokens<=8000 THEN '0–8k' WHEN e.input_tokens<=32000 THEN '8k–32k'
+        WHEN e.input_tokens<=128000 THEN '32k–128k' ELSE '128k+' END""",
     "all": "'all'",
 }
 
@@ -140,10 +146,25 @@ def usage(db, bounds, group, insights):
     """ if insights else """
         SELECT NULL request_id, NULL n, NULL tokens, NULL first_ms, NULL latency_ms, NULL cost WHERE 0
     """
+    sizes = join = ""
+    order = "1"
+    if group == "sessionsize":
+        sizes = """, sizes AS MATERIALIZED (
+            SELECT t.session_id, count(DISTINCT e.turn_id) turns
+            FROM archive_executions e JOIN archive_turns t USING(turn_id)
+            WHERE e.requested_us>=:start AND e.requested_us<:end
+              AND t.session_id IS NOT NULL AND t.transport!='import'
+            GROUP BY t.session_id
+        )"""
+        join = "LEFT JOIN sizes s ON s.session_id=t.session_id"
+        order = "min(s.turns) NULLS LAST"
+    elif group == "inputsize":
+        order = "min(e.input_tokens) NULLS LAST"
     # The only interpolated expressions are fixed SQL from this module.
     rows = db.execute(f"""
-        WITH matches AS MATERIALIZED ({matches})
+        WITH matches AS MATERIALIZED ({matches}) {sizes}
         SELECT {GROUPS[group]} AS bucket_name, count(*) executions,
+               count(DISTINCT t.session_id) known_sessions, count(DISTINCT e.turn_id) turns_with_execution,
                count(*) FILTER (WHERE e.outcome IN ('failed','truncated')) failures,
                count(*) FILTER (WHERE e.total_tokens IS NULL) unknown_usage,
                count(*) FILTER (WHERE e.quality IS NOT NULL AND e.quality!='complete') incomplete_usage,
@@ -161,9 +182,10 @@ def usage(db, bounds, group, insights):
                p95(m.first_ms) FILTER (WHERE m.n=1 AND e.streaming=1 AND e.outcome='completed') p95_ttft_ms,
                p95(m.latency_ms) FILTER (WHERE m.n=1 AND e.outcome='completed') p95_latency_ms
         FROM archive_executions e JOIN archive_turns t USING(turn_id)
+        {join}
         LEFT JOIN matches m ON m.request_id=e.execution_id
         WHERE e.requested_us>=:start AND e.requested_us<:end AND t.transport!='import'
-        GROUP BY 1 ORDER BY 1
+        GROUP BY 1 ORDER BY {order}
     """, bounds)
     result = []
     for record in rows:

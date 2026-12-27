@@ -2,7 +2,7 @@
 # Run the standard-library reader over SSH without installing a service or loading archive keys.
 [CmdletBinding()]
 param(
-    [ValidateSet('Model', 'Provider', 'Hour', 'Day', 'Transport', 'Outcome', 'All')]
+    [ValidateSet('Model', 'Provider', 'Hour', 'Day', 'Transport', 'Outcome', 'SessionSize', 'InputSize', 'All')]
     [string] $By = 'Model',
 
     [ValidateRange(1, 31)]

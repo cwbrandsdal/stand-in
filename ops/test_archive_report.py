@@ -115,6 +115,17 @@ class ArchiveReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(self.data, 0, 2000000, sample=501)
 
+    def test_session_and_input_buckets(self):
+        sizes = report(self.data, 0, 2000000, "sessionsize")["rows"]
+        one, = sizes
+        self.assertEqual((one["bucket_name"], one["known_sessions"], one["turns_with_execution"],
+                          one["executions"]), ("1–10", 1, 2, 4))
+        buckets = report(self.data, 0, 2000000, "inputsize")["rows"]
+        self.assertEqual([r["bucket_name"] for r in buckets], ["0–8k", "128k+", "Unknown input"])
+        self.assertEqual(sum(r["executions"] for r in buckets), 4)
+        self.assertEqual(sum(r["total_tokens"] or 0 for r in buckets), one["total_tokens"])
+        self.assertNotIn("private-session", json.dumps(sizes))
+
 
 if __name__ == "__main__":
     unittest.main()

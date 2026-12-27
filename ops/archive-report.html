@@ -48,12 +48,13 @@ function add(parent,tag,content,cls) {
   return el
 }
 const fields = historyReport ? {threads:'Threads',forks:'Forks',redactions:'Omissions'} :
- {total_tokens:'Reported tokens',executions:'Executions',cache_read_pct:'Input cache reads',output_tokens:'Output tokens',failures:'Failures',unknown_usage:'Unknown usage'}
+ {total_tokens:'Reported tokens',executions:'Executions',cache_read_pct:'Input cache reads',output_tokens:'Output tokens',known_sessions:'Known sessions',turns_with_execution:'Turns with executions',failures:'Failures',unknown_usage:'Unknown usage'}
 if(report.insights) Object.assign(fields,{p95_ttft_ms:'P95 first token',p95_latency_ms:'P95 latency',estimated_usd:'Estimated USD'})
 const start=report.start.slice(0,16).replace('T',' '), end=report.end.slice(0,16).replace('T',' ')
 get('dates').textContent = (historyReport && start.startsWith('1970') ? 'Through ' : start+' – ')+end+' · Oslo'
 get('heading').textContent=historyReport?'Imported T3 history':'Live archive'
-get('dimension').textContent=historyReport?'Thread creation month':report.by==='all'?'All executions':'By '+report.by
+const dimensions={sessionsize:'Turns with executions per session',inputsize:'Input tokens per execution',all:'All executions',month:'Thread creation month'}
+get('dimension').textContent=dimensions[report.by]||'By '+report.by
 const stats=historyReport?[['Threads',number(sum('threads'))],['Forks',number(sum('forks'))]]:
  [['Turns',number(report.turns.turns)],['Known sessions',number(report.turns.known_sessions)],['Reported tokens',compact(sum('total_tokens'))],['Unknown usage',number(sum('unknown_usage'))]]
 stats.push(['Archive size',number(report.storage.directory_bytes/1048576,1)+' MiB'])
@@ -70,7 +71,7 @@ function show(){
   const columns=[key,...Object.keys(fields).filter(k=>k!==key)]
   get('table').replaceChildren()
   const header=add(add(get('table'),'thead'),'tr')
-  add(header,'th',report.by[0].toUpperCase()+report.by.slice(1))
+  add(header,'th',({sessionsize:'Turns',inputsize:'Input size'})[report.by] || report.by[0].toUpperCase()+report.by.slice(1))
   for(const k of columns) add(header,'th',fields[k])
   const table=add(get('table'),'tbody')
   chart.replaceChildren()
