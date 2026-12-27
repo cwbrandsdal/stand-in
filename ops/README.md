@@ -31,6 +31,8 @@ For client setup see `X:\10-Operations\runbooks\cliproxyapi-client-proart.md`.
 The [local archive guide](conversation-archive.md) covers the opt-in SQLite database,
 encrypted content files, capacity limits, recovery and deletion. Recording is off by
 default. It uses the same VM as the hub and remains separate from Insights.
+The [T3 import instructions](conversation-archive.md#importing-regular-t3-code-conversations)
+cover offline history import and verification without enabling live recording.
 
 ## Read-only checks from ProArt
 

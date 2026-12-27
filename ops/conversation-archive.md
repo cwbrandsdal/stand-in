@@ -195,6 +195,8 @@ Timestamps ending in `_us` are Unix microseconds.
 | `export TURN_UUID` | Replays the selected turn in order after verifying identities and authenticated frames. |
 | `drain` | With the recorder stopped, recovers open turns and commits the remaining queue. |
 | `verify` | Checks SQLite structure, ordering, event authentication, graph edges, pack digests and frame authentication. |
+| `import-t3` | Imports one regular historical thread per line from standard input under the offline writer lock. |
+| `check-t3` | Replays and checks historical snapshots against the same input, returning only aggregate counts. |
 | `delete SESSION_DIGEST` | Deletes matching turn metadata and records deletion markers atomically. |
 | `delete-turn TURN_UUID` | Removes one turn, including a turn without a session ID. |
 | `expire RFC3339` | Deletes turns started strictly before the specified timestamp. |
@@ -227,6 +229,79 @@ deletion journal separately. To restore, use an empty private directory and
 the matching keyring. Apply `restore-deletions` before allowing reads. Run
 `compact`, `verify` and authorized sample replays. Never mix a newer spool
 with an older database or a directory from a different archive.
+
+## Importing regular T3 Code conversations
+
+The offline CLI can seed a separate archive while the proxy stays off or
+in measurement mode. The approved input consists of visible user and
+assistant messages, including inherited messages and archived threads.
+The importer accepts empty threads. It excludes provider subagent threads,
+raw activity, system instructions, commands and separate attachment files.
+It cannot recover provider-only context or billed tokens. Imports never
+insert executions or update Insights.
+
+Use the authenticated T3 list and read tools with the adapter in
+[`t3-history.mjs`](t3-history.mjs). Supply callbacks that return each
+tool's structured result. Use the actual installation identity, including
+for the local machine. Omit the remote routing argument on local calls
+when the host requires it. An example for an authorized source follows.
+
+```js
+import { listT3Threads, readT3Thread } from "./ops/t3-history.mjs";
+
+for (const { threadId } of await listT3Threads(list, environmentId)) {
+  const snapshot = await readT3Thread(read, environmentId, label, threadId);
+  await writeProtectedLine(JSON.stringify(snapshot) + "\n");
+}
+```
+
+Here `writeProtectedLine` is the caller's private pipe to the importer.
+Honor backpressure and check both processes' exit status. Never print the
+stream to a terminal. For a restartable batch, only stage authenticated
+ciphertext in restricted temporary storage. Use the same snapshots for
+verification, then dispose of temporary copies and transport keys.
+Inventory active and archived threads again after a long run to catch
+new or changed threads. Newest-page reads bound a snapshot of active work.
+
+Each UTF-8 JSONL line is one version 1 thread, under 32 MiB. It includes
+source environment, thread, project and fork identifiers, title, timestamps,
+archive flag, message count and ordered messages. Each message carries
+its source item ID, position, type, timestamp and text. Include available
+message and run references, visibility, source thread and requested and
+executed models. Only the recent runs exposed by T3 have run-level model
+metadata. Reassemble truncated text using the item cursor. The adapter
+uses `earlierPosition` to read older pages, including when `hasMore` is
+false. An interrupted or malformed thread cannot replace prior history.
+
+With the recorder stopped for the target directory, run `init` once, then
+feed the private stream into `import-t3`. Run `check-t3` with the same
+input to authenticate and reconstruct every snapshot, compare message
+text and order, and check omissions. Follow with `verify` and `stats`.
+Check all aggregate counts against the source inventory. Every completed
+line is a separate transaction. Rerunning unchanged input leaves content
+and counts unchanged. An updated snapshot may extend the previous message
+sequence. A shorter or conflicting transcript is rejected. A deletion
+tombstone prevents reinsertion.
+
+Each source thread occupies one archive turn with transport `import`,
+route `t3/history`, state `imported` and a `t3_thread` event followed by
+`finish`. The source environment and thread determine the stable keyed
+session and turn ID. Explicit parents use the same session namespace.
+The usual `export`, `delete`, `compact` and key recovery procedures apply.
+Content is shared by exact block identity. Message occurrences and their
+positions remain distinct. The same secret screening as live traffic
+applies, including replacement of an entire string when it matches.
+Use an import-aware admin binary for this archive.
+
+On the operator workstation [`Invoke-Archive.ps1`](Invoke-Archive.ps1)
+runs the Luna CLI over SSH, using the two named archive entries in
+LocalSecrets. It accepts a binary `-InputStream` or redirected stdin
+for `import-t3` and `check-t3`. The launcher is for the initial version
+1 keyring. Update it before rotating keys. The hub has no need for these
+credentials during a historical import.
+
+Run `node --test ops/t3-history.test.mjs` and
+`go test -count=1 -run '^TestT3' ./internal/archive` with synthetic data.
 
 ## Reproducible synthetic tests
 

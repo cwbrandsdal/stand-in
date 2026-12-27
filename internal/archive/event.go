@@ -17,6 +17,7 @@ const (
 	providerResponse = "provider_response"
 	clientOutput     = "client_output"
 	accounting       = "usage"
+	t3Thread         = "t3_thread"
 	finish           = "finish"
 	gap              = "gap"
 )
@@ -71,11 +72,15 @@ func (e event) validate() error {
 		return errInvalid
 	}
 	switch e.Kind {
+	case t3Thread:
+		if e.Session == "" || e.Root == "" || e.Transport != "import" || e.Route != t3Route || e.Execution != "" || e.Usage != nil {
+			return errInvalid
+		}
 	case clientRequest, clientEvents, providerRequest, providerResponse, clientOutput, accounting, finish, gap:
 	default:
 		return errInvalid
 	}
-	if (e.Seq == 1) != (e.Kind == clientRequest) {
+	if (e.Seq == 1) != (e.Kind == clientRequest || e.Kind == t3Thread) {
 		return errInvalid
 	}
 	return nil

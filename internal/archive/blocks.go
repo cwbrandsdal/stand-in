@@ -203,6 +203,7 @@ func unpack(raw []byte) (block, error) {
 type blocks map[ID][]byte
 
 type builder struct {
+	history    bool
 	memo       *memo
 	owner      *Recorder
 	held       int

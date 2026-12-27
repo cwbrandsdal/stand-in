@@ -211,6 +211,13 @@ func (b *builder) value(r *recipe, name string, v ojson.Result, depth int) {
 			b.redact(r, "sensitive text")
 			return
 		}
+		// Keep short, high-cardinality import metadata in the encrypted
+		// message recipe. Text and titles retain normal block sharing.
+		if b.history && name != "text" && name != "title" && len(v.Str) <= 128 {
+			r.data = append(r.data, stringTag)
+			r.field(v.Str)
+			return
+		}
 		switch name {
 		case "type", "role", "model", "id", "call_id", "tool_call_id", "tool_use_id", "response_id", "item_id", "event_id", "previous_response_id",
 			"system_fingerprint", "name", "status", "object", "finish_reason", "stop_reason", "mime_type", "media_type":

@@ -444,7 +444,7 @@ func (s *Store) metadata(ctx context.Context, tx *sql.Tx, e event, ids map[ID]in
 	if err != nil {
 		return err
 	}
-	if e.Kind == clientRequest {
+	if e.Kind == clientRequest || e.Kind == t3Thread {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO archive_turns(id,started_us,route,transport) VALUES(?,?,?,?)", e.Turn, e.Time.UnixMicro(), e.Route, e.Transport); err != nil {
 			return err
 		}
