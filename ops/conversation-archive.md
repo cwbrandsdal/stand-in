@@ -272,6 +272,7 @@ metadata and should be kept private, outside the repo.
 # The last 24 hours. Use the returned object from other scripts too.
 $r = ./ops/Get-ArchiveReport.ps1 -By Model -ReuseSample 100
 $r.turns
+$r.coverage
 $r.rows | Sort-Object total_tokens -Descending |
     Format-Table bucket_name, executions, total_tokens, cache_read_pct, p95_ttft_ms, failure_pct
 $r.reuse
@@ -326,12 +327,19 @@ intervals and allow a few minutes for the two asynchronous writers to settle.
   counts separately. An all-unknown group has null tokens. Cache percentage
   is cache-read input divided by input, independent of archive deduplication.
   Check the unknown and incomplete counts alongside totals.
+- **Coverage.** Compare `$r.coverage` for settled live windows. It counts
+  unique matches between archive execution UUIDs and Insights request IDs,
+  `archive_only` executions and `insights_only` requests with IDs. It lists
+  Insights rows without IDs separately. When an execution matches several
+  requests, `ambiguous` counts that execution once and `ambiguous_requests`
+  counts all its matches. The two token totals cover each store's full
+  window. Check unknown usage and per-match `token_mismatches` too. A
+  difference can reflect exclusions, the start of recording, writer lag or
+  different retention. Use turn gap counts to check content omissions even
+  if all usage matches. Coverage is omitted for history and `-ArchiveOnly`.
 - **Reliability and cost.** Failed or truncated attempts contribute to
-  failure rates. The time-bounded join matches execution UUIDs to Insights
-  request IDs. Only unique matches contribute latency and estimated USD.
-  Check `matched`, `ambiguous`, `token_mismatches` and `priced` before using
-  estimates. Unmatched rows may reflect lag or different retention. This
-  join cannot prove that every Insights request was recorded. Prices are
+  failure rates. Only unique matches contribute latency and estimated USD.
+  Check `matched` and `priced` before using estimates. Prices are
   modeled equivalents and may differ from subscription charges. P95 uses
   positive durations for completed attempts, with streaming only for
   first-token measurements. Small samples are unstable.

@@ -76,6 +76,24 @@ class ArchiveReportTest(unittest.TestCase):
         for path, content in before.items():
             self.assertEqual(content, path.read_bytes())
 
+    def test_coverage_in_both_directions(self):
+        db = sqlite3.connect(self.data / "insights.db")
+        db.executescript("""
+            INSERT INTO requests VALUES
+             (1550,'private-excluded',1000,0,0,NULL),(1550,'private-excluded',20,0,0,NULL),
+             (1600,NULL,77,0,0,NULL),(1600,'',3,0,0,NULL),(2200,'private-late',9,0,0,NULL);
+        """)
+        db.close()
+        for by in ("all", "model", "sessionsize", "inputsize"):
+            summary = report(self.data, 1500000, 2000000, by)["coverage"]
+            self.assertEqual(summary, dict(
+                insights_requests=8, insights_tokens=1233, insights_without_id=2,
+                executions=4, matched=2, ambiguous=1, ambiguous_requests=2,
+                token_mismatches=1, archive_tokens=5000000114, archive_only=1, insights_only=2))
+        empty = report(self.data, 2100000, 2300000)["coverage"]
+        self.assertEqual((empty["executions"], empty["archive_tokens"], empty["insights_only"]), (0, None, 1))
+        self.assertIsNone(report(self.data, 1500000, 1550000)["coverage"]["archive_tokens"])
+
     def test_windows_and_optional_join(self):
         (self.data / "insights.db").unlink()
         for by in ("day", "hour", "provider", "model", "transport", "outcome", "all"):
@@ -84,6 +102,7 @@ class ArchiveReportTest(unittest.TestCase):
             self.assertEqual(row["unknown_usage"], 1)
             self.assertIsNone(row["total_tokens"])
             self.assertIsNone(row["matched"])
+            self.assertNotIn("coverage", data)
             self.assertEqual(data["storage"]["tiny_text_blocks"], 0)
         self.assertFalse((self.data / "insights.db").exists())
         self.assertEqual(report(self.data, 0, 1, insights=False)["rows"], [])
@@ -101,6 +120,7 @@ class ArchiveReportTest(unittest.TestCase):
         (self.data / "insights.db").unlink()
         result = report(self.data, 0, 2000000, history=True)
         self.assertFalse(result["insights"])
+        self.assertNotIn("coverage", result)
         self.assertEqual(result["rows"], [dict(bucket_name="1970-01", threads=1, forks=0, redactions=0)])
         self.assertNotIn("tokens", json.dumps(result))
 

@@ -175,6 +175,7 @@ def usage(db, bounds, group, insights):
                round(100.0 * sum(e.cache_read_tokens) / nullif(sum(e.input_tokens),0),2) cache_read_pct,
                round(100.0 * count(*) FILTER (WHERE e.outcome IN ('failed','truncated')) / count(*),2) failure_pct,
                count(*) FILTER (WHERE m.n=1) matched, count(*) FILTER (WHERE m.n>1) ambiguous,
+               coalesce(sum(m.n) FILTER (WHERE m.n>1),0) ambiguous_requests,
                count(*) FILTER (WHERE m.n=1 AND m.tokens!=e.total_tokens) token_mismatches,
                count(*) FILTER (WHERE m.n=1 AND m.cost IS NOT NULL) priced,
                round(sum(m.cost) FILTER (WHERE m.n=1),6) estimated_usd,
@@ -191,10 +192,29 @@ def usage(db, bounds, group, insights):
     for record in rows:
         row = dict(record)
         if not insights:
-            for field in ("matched", "ambiguous", "token_mismatches", "priced", "ttft_samples"):
+            for field in ("matched", "ambiguous", "ambiguous_requests", "token_mismatches", "priced", "ttft_samples"):
                 row[field] = None
         result.append(row)
     return result
+
+
+def coverage(db, bounds, rows):
+    # Archive execution IDs are unique, but Insights can have several rows
+    # per ID. Account for those rows separately from missing IDs on either side.
+    result = dict(db.execute("""
+        SELECT count(*) insights_requests, sum(total_tokens) insights_tokens,
+               count(*) FILTER (WHERE request_id IS NULL OR request_id='') insights_without_id
+        FROM insights.requests WHERE ts_ms>=:start/1000 AND ts_ms<(:end+999)/1000
+    """, bounds).fetchone())
+    for key in ("executions", "matched", "ambiguous", "ambiguous_requests", "token_mismatches"):
+        result[key] = sum(r[key] for r in rows)
+    totals = [r["total_tokens"] for r in rows if r["total_tokens"] is not None]
+    result["archive_tokens"] = sum(totals) if totals else None
+    result["archive_only"] = result["executions"] - result["matched"] - result["ambiguous"]
+    result["insights_only"] = (result["insights_requests"] - result["insights_without_id"]
+                               - result["matched"] - result["ambiguous_requests"])
+    return result
+
 
 def report(data, start, end, group="model", history=False, insights=True, after=None, zone=timezone.utc, sample=0):
     if group not in GROUPS or not 0 <= start < end <= 253402300799000000:
@@ -238,6 +258,8 @@ def report(data, start, end, group="model", history=False, insights=True, after=
             result["by"] = group
             result["turns"] = turns(db, bounds)
             result["rows"] = usage(db, bounds, group, insights)
+            if insights:
+                result["coverage"] = coverage(db, bounds, result["rows"])
             if sample:
                 result["reuse"] = reuse(db, bounds, sample)
         result["storage"] = storage(db, root, after)

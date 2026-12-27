@@ -38,6 +38,7 @@ const historyReport = report.archive === 'history'
 const rows = report.rows
 const sum = key => rows.some(r => r[key] != null) ? rows.reduce((n,r) => n+(r[key]||0),0) : null
 const number = (n,digits=0) => n == null ? '—' : n.toLocaleString('en-US',{maximumFractionDigits:digits})
+const count = (n,unit) => number(n)+' '+unit+(n===1?'':'s')
 const compact = n => n == null ? '—' : Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n)
 const format = (n,k) => n == null ? '—' : k.endsWith('_pct') ? number(n,2)+'%' : k.endsWith('_ms') ? number(n/1000,2)+' s' : k.endsWith('_usd') ? '$'+number(n,2) : number(n)
 function add(parent,tag,content,cls) {
@@ -93,10 +94,23 @@ show()
 if(historyReport){
   get('note').textContent='Each imported thread counts once, including forks. Historical messages have no provider token or price reports.'
 } else {
-  const t=report.turns, parts=[number(t.in_progress)+' open turns',number(t.with_gaps)+' turns with gaps',number(t.cancelled)+' cancellations',number(t.closed_without_execution)+' closed without a recorded execution']
-  if(report.insights && rows.length) parts.push(number(sum('matched'))+' of '+number(sum('executions'))+' executions matched once in Insights',number(sum('token_mismatches'))+' token mismatches',number(sum('priced'))+' priced')
+  const t=report.turns, parts=[count(t.in_progress,'open turn'),count(t.with_gaps,'turn')+' with gaps',count(t.cancelled,'cancellation'),number(t.closed_without_execution)+' closed without a recorded execution']
+  if(report.coverage) {
+    const c=report.coverage
+    parts.push(number(c.matched)+' matched once across '+count(c.executions,'archive execution')+' and '+count(c.insights_requests,'Insights request'),number(c.token_mismatches)+' with different token totals')
+    if(c.archive_only || c.insights_only) parts.push(number(c.archive_only)+' archive only',number(c.insights_only)+' Insights only')
+    if(c.ambiguous) parts.push(count(c.ambiguous,'execution')+' with duplicate matches')
+    if(c.insights_without_id) parts.push(count(c.insights_without_id,'request')+' without IDs')
+    if(rows.length) parts.push(number(sum('priced'))+' priced')
+  }
   get('health').textContent=parts.join(' · ')
-  get('note').textContent=(report.reuse ? 'Across the latest '+number(report.reuse.sampled_inputs)+' sampled inputs, shared text accounted for '+format(report.reuse.reuse_pct,'reuse_pct')+' of referenced text bytes. ' : '')+'Cache reads measure provider caching. Reasoning is included in output. '+(report.insights?'Prices are estimates and can differ from your bill. ':'')+'Storage covers the entire archive.'
+  const notes=[]
+  if(report.reuse?.reuse_pct!=null) notes.push('Across the latest '+count(report.reuse.sampled_inputs,'sampled input')+', shared text accounted for '+format(report.reuse.reuse_pct,'reuse_pct')+' of referenced text bytes.')
+  notes.push('Cache reads measure provider caching. Reasoning is included in output.')
+  if(report.insights) notes.push('Prices are estimates and can differ from your bill.')
+  if(report.coverage?.insights_only) notes.push('Insights can include excluded traffic, earlier requests and requests still being recorded.')
+  notes.push('Storage covers the entire archive.')
+  get('note').textContent=notes.join(' ')
 }
 </script>
 </html>
