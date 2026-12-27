@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -509,7 +511,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 	consumeSession = true
 
-	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
+	if errRelay := relayWebsockets(c, downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, runtimeConfig, "relay", errRelay)
 		log.WithError(errRelay).Debug("codex live sideband relay closed")
 	}
@@ -632,10 +634,12 @@ func websocketCloseFunc(name string, conn *websocket.Conn) func() error {
 	}
 }
 
-func relayWebsockets(downstream, upstream *websocket.Conn) error {
+func relayWebsockets(c *gin.Context, downstream, upstream *websocket.Conn) error {
+	recorder := archive.NewRelay(c.Request, c.FullPath())
+	defer recorder.Close()
 	results := make(chan error, 2)
-	go func() { results <- copyWebsocket(upstream, downstream) }()
-	go func() { results <- copyWebsocket(downstream, upstream) }()
+	go func() { results <- copyWebsocket(upstream, downstream, recorder, true) }()
+	go func() { results <- copyWebsocket(downstream, upstream, recorder, false) }()
 
 	firstErr := <-results
 	closeCode, closeReason := websocketCloseDetails(firstErr)
@@ -648,7 +652,7 @@ func relayWebsockets(downstream, upstream *websocket.Conn) error {
 	return firstErr
 }
 
-func copyWebsocket(destination, source *websocket.Conn) error {
+func copyWebsocket(destination, source *websocket.Conn, recorder *archive.Relay, fromClient bool) error {
 	for {
 		messageType, reader, errReader := source.NextReader()
 		if errReader != nil {
@@ -658,8 +662,23 @@ func copyWebsocket(destination, source *websocket.Conn) error {
 		if errWriter != nil {
 			return errWriter
 		}
+		var data []byte
+		if recorder != nil && messageType == websocket.TextMessage {
+			prefix, errRead := io.ReadAll(io.LimitReader(reader, recorder.Limit()+1))
+			if errRead != nil {
+				_ = writer.Close()
+				return errRead
+			}
+			reader = io.MultiReader(bytes.NewReader(prefix), reader)
+			if int64(len(prefix)) <= recorder.Limit() {
+				data = prefix
+			}
+		}
 		_, errCopy := io.Copy(writer, reader)
 		errClose := writer.Close()
+		if errCapture := recorder.Frame(fromClient, data, errCopy == nil && errClose == nil); errCapture != nil {
+			return errCapture
+		}
 		if errCopy != nil {
 			return errCopy
 		}

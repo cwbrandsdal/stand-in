@@ -26,6 +26,12 @@ Keep credentials, runtime files and private addresses out of this public fork. T
 `X:\10-Operations\server\hyper-v\runbooks\create-luna.md` covers the network and VM setup.
 For client setup see `X:\10-Operations\runbooks\cliproxyapi-client-proart.md`.
 
+## Optional conversation archive
+
+The [local archive guide](conversation-archive.md) covers the opt-in SQLite database,
+encrypted content files, capacity limits, recovery and deletion. Recording is off by
+default. It uses the same VM as the hub and remains separate from Insights.
+
 ## Read-only checks from ProArt
 
 ```powershell

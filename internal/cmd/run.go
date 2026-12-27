@@ -10,7 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/insights"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -57,6 +59,11 @@ func StartServiceWithPluginHost(cfg *config.Config, configPath string, localPass
 		}))
 	}
 
+	recorder, err := configureArchive(runCtx, builder)
+	if err != nil {
+		return err
+	}
+	defer closeArchive(recorder)
 	service, err := builder.Build()
 	if err != nil {
 		log.Errorf("failed to build proxy service: %v", err)
@@ -96,8 +103,16 @@ func StartServiceBackgroundWithPluginHost(cfg *config.Config, configPath string,
 	ctx, cancelFn := context.WithCancel(context.Background())
 	doneCh := make(chan struct{})
 
+	recorder, err := configureArchive(ctx, builder)
+	if err != nil {
+		log.Error("failed to initialize conversation archive")
+		cancelFn()
+		close(doneCh)
+		return cancelFn, doneCh
+	}
 	service, err := builder.Build()
 	if err != nil {
+		closeArchive(recorder)
 		log.Errorf("failed to build proxy service: %v", err)
 		close(doneCh)
 		return cancelFn, doneCh
@@ -106,6 +121,7 @@ func StartServiceBackgroundWithPluginHost(cfg *config.Config, configPath string,
 	insightsService := insights.Start(configPath)
 	go func() {
 		defer close(doneCh)
+		defer closeArchive(recorder)
 		defer insightsService.Stop()
 		if err := service.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Errorf("proxy service exited with error: %v", err)
@@ -113,6 +129,26 @@ func StartServiceBackgroundWithPluginHost(cfg *config.Config, configPath string,
 	}()
 
 	return cancelFn, doneCh
+}
+
+func configureArchive(ctx context.Context, builder *cliproxy.Builder) (*archive.Recorder, error) {
+	recorder, err := archive.StartFromEnv(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if recorder != nil {
+		builder.WithServerOptions(api.WithMiddleware(func(c *gin.Context) {
+			c.Request = c.Request.WithContext(recorder.Context(c.Request.Context()))
+			c.Next()
+		}))
+	}
+	return recorder, nil
+}
+
+func closeArchive(recorder *archive.Recorder) {
+	if err := recorder.Close(); err != nil {
+		log.Error("failed to close conversation archive")
+	}
 }
 
 // WaitForCloudDeploy waits indefinitely for shutdown signals in cloud deploy mode

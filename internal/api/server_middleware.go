@@ -532,7 +532,7 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 			if c.IsAborted() {
 				return
 			}
-			c.Next()
+			handlers.ServeInference(c)
 			return
 		}
 
@@ -604,6 +604,6 @@ func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handl
 		if c.IsAborted() {
 			return
 		}
-		c.Next()
+		handlers.ServeInference(c)
 	}
 }

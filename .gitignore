@@ -1,5 +1,6 @@
 # Binaries
 cli-proxy-api
+/stand-in-archive
 *.exe
 
 # Configuration
@@ -19,6 +20,14 @@ examples/plugin/bin/*
 pgstore/*
 gitstore/*
 objectstore/*
+
+# Local conversation archive (keep the actual directory outside the checkout)
+/conversation-archive/
+archive.sqlite3*
+**/packs/.archive-id
+**/packs/*.pack
+**/spool/*.wal
+**/spool/checkpoint*
 
 # Static assets
 static/*

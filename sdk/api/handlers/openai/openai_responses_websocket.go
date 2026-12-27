@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -165,6 +166,7 @@ func (s *responsesWebsocketActiveTurnDisconnectState) hasAlternativeTarget(h *Op
 
 type responsesWebsocketWriter struct {
 	conn    *websocket.Conn
+	archive *archive.Socket
 	writeMu sync.Mutex
 	closing atomic.Bool
 	pinging atomic.Bool
@@ -376,6 +378,7 @@ func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte,
 		(*hook)()
 	}
 	errWrite := w.conn.WriteMessage(websocket.TextMessage, payload)
+	w.archive.Delivered(payload, errWrite)
 	if errWrite == nil && closeCode > 0 {
 		closePayload := websocket.FormatCloseMessage(closeCode, truncateWebsocketCloseReason(closeReason, wsCloseReasonMaxBytes))
 		_ = w.conn.WriteControl(websocket.CloseMessage, closePayload, time.Time{})
@@ -565,6 +568,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		return
 	}
 	writer := newResponsesWebsocketWriter(conn)
+	writer.archive = archive.NewSocket(c.Request, c.FullPath())
+	defer writer.archive.End(true)
 	passthroughSessionID := uuid.NewString()
 	// After the upgrade, error-only HTTP logs cannot consume deferred bodies.
 	// Apply the policy before routing so plugin callbacks inherit it as well.
@@ -846,6 +851,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 
 	for {
+		writer.archive.End(false)
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
@@ -933,7 +939,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			continue
 		}
-		executionParent := context.WithValue(c.Request.Context(), "gin", c)
+		if errCapture := writer.archive.Begin(c.Request, payload); errCapture != nil {
+			_, _ = writer.closeWithCloseFrame(websocket.CloseTryAgainLater, "Conversation archive unavailable")
+			return
+		}
+		executionParent := context.WithValue(writer.archive.Context(c.Request.Context()), "gin", c)
 		executionParent, routeOverridesModelResolution := h.PrepareStreamModelRoute(
 			executionParent,
 			h.HandlerType(),

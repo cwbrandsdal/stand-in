@@ -30,6 +30,12 @@ func ReadRawRequestBody(c *gin.Context) ([]byte, error) {
 	if c == nil || c.Request == nil || c.Request.Body == nil {
 		return nil, errors.New("cannot read nil body")
 	}
+	if body, ok := c.Request.Body.(*archiveBody); ok && body.Len() == len(body.raw) {
+		raw := body.raw
+		body.Reset(nil)
+		body.raw, body.decoded = nil, nil
+		return raw, nil
+	}
 	maxBytes := c.GetInt64(MaxRequestBodyBytesContextKey)
 	return readAllWithContentLengthHint(c.Request.Body, c.Request.ContentLength, maxBytes)
 }
@@ -61,6 +67,16 @@ func ReadRequestBody(c *gin.Context) ([]byte, error) {
 	maxBytes := int64(0)
 	if c != nil {
 		maxBytes = c.GetInt64(MaxRequestBodyBytesContextKey)
+		if c.Request != nil {
+			if body, ok := c.Request.Body.(*archiveBody); ok && body.decoded != nil && body.Len() == len(body.raw) &&
+				body.encoding == strings.TrimSpace(c.Request.Header.Get("Content-Encoding")) && (maxBytes <= 0 || int64(len(body.decoded)) <= maxBytes) {
+				decoded := body.decoded
+				body.Reset(nil)
+				body.raw, body.decoded = nil, nil
+				c.Request.Header.Del("Content-Encoding")
+				return decoded, nil
+			}
+		}
 	}
 	raw, err := ReadRawRequestBody(c)
 	if err != nil {

@@ -339,7 +339,9 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		logReq.BodyWriter = doc
 		logReq.BodyLen = doc.Len()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, logReq)
+	if errCapture := helps.RecordAPIDocument(ctx, e.cfg, logReq, doc); errCapture != nil {
+		return resp, errCapture
+	}
 
 	var modelOnlyNonStream sdktranslator.ResponseNonStreamTransform
 	if from == sdktranslator.FormatOpenAIResponse && responseFormat == from {
@@ -696,7 +698,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		logReq.BodyWriter = doc
 		logReq.BodyLen = doc.Len()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, logReq)
+	if errCapture := helps.RecordAPIDocument(ctx, e.cfg, logReq, doc); errCapture != nil {
+		return resp, errCapture
+	}
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpResp, err := doCodexRequestWithDoc(httpClient, httpReq, doc, prepareHeaders, nil)

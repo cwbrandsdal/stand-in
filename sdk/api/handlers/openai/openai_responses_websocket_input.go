@@ -172,6 +172,12 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 			// Control frames bypass response.create normalization. The original
 			// response_id, mode, and extension fields must reach upstream unchanged.
 			if json.Valid(payload) && ojson.GetBytesNoCopy(payload, "type").String() == "response.interrupt" {
+				if writer != nil {
+					if errCapture := writer.archive.Control(payload, nil); errCapture != nil {
+						cancel(errCapture)
+						return
+					}
+				}
 				appendResponsesInterruptDiagnostic(timeline, payload, "")
 				errInterrupt := interrupt(payload)
 				switch {

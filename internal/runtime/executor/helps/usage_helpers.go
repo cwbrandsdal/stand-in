@@ -19,6 +19,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -32,6 +33,7 @@ import (
 )
 
 type UsageReporter struct {
+	archiveTurn          *archive.Turn
 	Upstream             *usage.UpstreamObserver
 	requestID            string
 	traceID              string
@@ -169,6 +171,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
 	}
+	reporter.archiveTurn, reporter.requestID = archive.StartExecution(ctx, reporter.requestID)
 	return reporter
 }
 
@@ -783,6 +786,7 @@ func (r *UsageReporter) publishAttemptRecord(ctx context.Context, record usage.R
 func (r *UsageReporter) publishRecord(ctx context.Context, record usage.Record) {
 	record.ResponseHeaders = internallogging.GetResponseHeaders(ctx)
 	if r != nil {
+		r.archiveTurn.Report(record)
 		ctx = usage.WithCapturedIdentity(ctx, r.apiKey, r.accessProvider, r.isNativeKey)
 	}
 	usage.PublishRecord(ctx, record)

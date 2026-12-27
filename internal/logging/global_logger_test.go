@@ -24,6 +24,30 @@ func setMigrationConsoleOutputForTest(w io.Writer) func() {
 	}
 }
 
+func TestLogFormatterArchiveCounters(t *testing.T) {
+	entry := log.NewEntry(log.New())
+	entry.Data = log.Fields{"operation": "conversation_archive", "turns": 5000, "tokens": int64(4900720000),
+		"archive_blocked": false, "estimated_pack_bytes": int64(1234), "queue_bytes": 42, "queue_records": 3,
+		"provider_in": "private", "unlisted": 999}
+	line, err := (&LogFormatter{}).Format(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"turns=5000", "tokens=4900720000", "estimated_pack_bytes=1234", "queue_bytes=42", "queue_records=3", "archive_blocked=false"} {
+		if !strings.Contains(string(line), want) {
+			t.Fatalf("missing counter %s", want)
+		}
+	}
+	if strings.Contains(string(line), "private") || strings.Contains(string(line), "unlisted") {
+		t.Fatal("unexpected archive log field")
+	}
+	delete(entry.Data, "operation")
+	line, err = (&LogFormatter{}).Format(entry)
+	if err != nil || strings.Contains(string(line), "tokens=") {
+		t.Fatal("archive counters appeared on an unrelated entry", err)
+	}
+}
+
 func TestLogFormatterPrintsVersionField(t *testing.T) {
 	entry := log.NewEntry(log.New())
 	entry.Time = time.Date(2026, 6, 9, 11, 10, 2, 0, time.Local)

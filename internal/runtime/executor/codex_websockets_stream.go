@@ -133,7 +133,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		AuthType:  authType,
 		AuthValue: authValue,
 	}
-	helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
+	if errCapture := helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog, wsReqBody); errCapture != nil {
+		unlockStreamSession()
+		return nil, errCapture
+	}
 
 	var conn *websocket.Conn
 	var closer *websocketConnectionCloser
@@ -289,7 +292,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			readCh = sess.activate(conn)
 			restoreMultiAgentV2 = !multiAgentV2Conflict && (optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 			// Transport retries reuse the exact framed payload from the initial write.
-			helps.RecordAPIWebsocketRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+			if errCapture := helps.RecordAPIWebsocketRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 				URL:       wsURL,
 				Method:    "WEBSOCKET",
 				Headers:   wsHeaders.Clone(),
@@ -299,7 +302,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				AuthLabel: authLabel,
 				AuthType:  authType,
 				AuthValue: authValue,
-			})
+			}, wsReqBody); errCapture != nil {
+				sess.clearActive(conn, readCh)
+				sess.reqMu.Unlock()
+				return nil, errCapture
+			}
 			recordAPIWebsocketHandshake(ctx, e.cfg, respHSRetry)
 			reporter.StartResponseTTFT()
 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)

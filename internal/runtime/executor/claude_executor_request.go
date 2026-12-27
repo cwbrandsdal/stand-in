@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -2090,6 +2091,11 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte
 	if resp != nil && resp.Body != nil {
 		if errClose := resp.Body.Close(); errClose != nil {
 			log.Errorf("claude executor: close rejected compressed response body error: %v", errClose)
+		}
+	}
+	if resp != nil {
+		if errCapture := archive.EncodingRetry(req.Context(), resp.StatusCode); errCapture != nil {
+			return nil, errCapture
 		}
 	}
 	return client.Do(req)

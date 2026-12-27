@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -68,7 +69,29 @@ func requestLogCaptureEnabled(cfg *config.Config) bool {
 }
 
 // RecordAPIRequest stores the upstream request metadata in Gin context for request logging.
-func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) {
+func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) error {
+	if len(info.Body) > 0 || info.BodyWriter != nil {
+		if err := archive.Provider(ctx, info.Provider, info.Body, info.BodyWriter, info.BodyLen); err != nil {
+			return err
+		}
+	}
+	recordAPIRequestLog(ctx, cfg, info)
+	return nil
+}
+
+// RecordAPIDocument keeps the final business payload separate from the log
+// view, which can intentionally omit managed instructions.
+func RecordAPIDocument(ctx context.Context, cfg *config.Config, info UpstreamRequestLog, doc *ojson.Doc) error {
+	if archive.Current(ctx) != nil && doc != nil {
+		if err := archive.Provider(ctx, info.Provider, nil, doc, doc.Len()); err != nil {
+			return err
+		}
+	}
+	recordAPIRequestLog(ctx, cfg, info)
+	return nil
+}
+
+func recordAPIRequestLog(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) {
 	if cfg == nil || cfg.CommercialMode {
 		return
 	}
@@ -402,6 +425,7 @@ func writeAPIRequestLogHeader(w io.StringWriter, index int, info UpstreamRequest
 
 // RecordAPIResponseMetadata captures upstream response status/header information for the latest attempt.
 func RecordAPIResponseMetadata(ctx context.Context, cfg *config.Config, status int, headers http.Header) {
+	archive.ProviderStatus(ctx, status)
 	logging.SetResponseHeaders(ctx, headers)
 	if !requestLogCaptureEnabled(cfg) {
 		recordDeferredResponseMetadata(ctx, cfg, status, headers)
@@ -534,6 +558,14 @@ type APIResponseStreamLogger struct {
 // BindAPIResponseStreamLogger captures the current request's logging targets synchronously
 // so an asynchronous stream worker never reads or mutates a pooled Gin context.
 func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIResponseStreamLogger {
+	logger := bindAPIResponseStreamLogger(ctx, cfg)
+	if logger == nil && archive.Current(ctx) != nil {
+		return &APIResponseStreamLogger{ctx: ctx}
+	}
+	return logger
+}
+
+func bindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIResponseStreamLogger {
 	if cfg == nil || cfg.CommercialMode {
 		return nil
 	}
@@ -603,6 +635,7 @@ func (l *APIResponseStreamLogger) AppendChunk(chunk []byte) {
 	if l == nil {
 		return
 	}
+	archive.ProviderData(l.ctx, chunk, false)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.capture != nil && l.capture.IsClosed() {
@@ -662,6 +695,7 @@ func (l *APIResponseStreamLogger) RecordError(err error) {
 
 // AppendAPIResponseChunk appends an upstream response chunk to Gin context for request logging.
 func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
+	archive.ProviderData(ctx, chunk, false)
 	if !requestLogCaptureEnabled(cfg) {
 		appendDeferredResponseChunk(ctx, cfg, chunk)
 		return
@@ -734,12 +768,26 @@ func appendChunkToAttempt(attempt *upstreamAttempt, data []byte, write func([]by
 }
 
 // RecordAPIWebsocketRequest stores an upstream websocket request event in Gin context.
-func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) {
+func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info UpstreamRequestLog, finalPayload ...[]byte) error {
+	body := info.Body
+	if len(finalPayload) > 0 {
+		body = finalPayload[0]
+	}
+	if len(body) > 0 {
+		if err := archive.Provider(ctx, info.Provider, body, nil, 0); err != nil {
+			return err
+		}
+	}
+	recordAPIWebsocketLog(ctx, cfg, info)
+	return nil
+}
+
+func recordAPIWebsocketLog(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) {
 	if cfg == nil || cfg.CommercialMode {
 		return
 	}
 	if !cfg.RequestLog {
-		RecordAPIRequest(ctx, cfg, info)
+		recordAPIRequestLog(ctx, cfg, info)
 		return
 	}
 	ginCtx := ginContextFrom(ctx)
@@ -841,6 +889,7 @@ func WebsocketUpgradeRequestURL(rawURL string) string {
 
 // AppendAPIWebsocketResponse stores an upstream websocket response frame in Gin context.
 func AppendAPIWebsocketResponse(ctx context.Context, cfg *config.Config, payload []byte) {
+	archive.ProviderData(ctx, payload, true)
 	if !requestLogCaptureEnabled(cfg) {
 		appendDeferredResponseChunk(ctx, cfg, payload)
 		return

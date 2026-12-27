@@ -202,7 +202,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		logReq.BodyWriter = doc
 		logReq.BodyLen = doc.Len()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, logReq)
+	if errCapture := helps.RecordAPIDocument(ctx, e.cfg, logReq, doc); errCapture != nil {
+		return nil, errCapture
+	}
 
 	model := req.Model
 	var modelOnly sdktranslator.ResponseStreamTransform

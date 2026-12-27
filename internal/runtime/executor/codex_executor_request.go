@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpfetch"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -509,6 +510,9 @@ func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, bu
 		prepareHeaders(plainReq)
 	}
 	alignCodexContentEncoding(plainReq)
+	if errCapture := archive.EncodingRetry(req.Context(), resp.StatusCode); errCapture != nil {
+		return nil, errCapture
+	}
 	resp, errDo = client.Do(plainReq)
 	if errDo != nil {
 		return nil, errDo

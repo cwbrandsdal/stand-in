@@ -82,6 +82,14 @@ var quotedLogFields = map[string]struct{}{
 
 var pluginPathFieldOrder = []string{"path", "active_path", "retired_path"}
 
+var archiveCounterFields = []string{
+	"turns", "provider_requests", "executions", "streams", "tokens", "gaps", "redactions",
+	"client_in", "client_out", "provider_in", "provider_out", "buffered_bytes",
+	"unique_text_bytes", "unique_media_bytes", "estimated_pack_bytes",
+	"queue_bytes", "queue_high_water_bytes", "journal_written_bytes", "queue_records",
+	"active_turns", "archive_bytes", "archive_blocked",
+}
+
 var copilotPlanFieldOrder = []string{
 	"tier", "source", "pattern", "steps", "intent", "decision", "candidate_model", "effective_model",
 	"anchor_cap_vector", "hydra_scores", "scores_status", "drift_distance", "escalate_threshold",
@@ -133,6 +141,14 @@ func (m *LogFormatter) Format(entry *log.Entry) ([]byte, error) {
 		if pluginID, ok := entry.Data["plugin_id"]; ok && strings.TrimSpace(fmt.Sprint(pluginID)) != "" {
 			for _, k := range pluginPathFieldOrder {
 				if v, ok := entry.Data[k]; ok {
+					fields = append(fields, fmt.Sprintf("%s=%v", k, v))
+				}
+			}
+		}
+		if entry.Data["operation"] == "conversation_archive" {
+			for _, k := range archiveCounterFields {
+				switch v := entry.Data[k].(type) {
+				case int, int64, bool:
 					fields = append(fields, fmt.Sprintf("%s=%v", k, v))
 				}
 			}

@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/archive"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -507,7 +508,15 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Lock()
 				localCompactionDeliveredAny = false
 				metadataMu.Unlock()
-				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(writerFollowupCtx, auth, nextReq, nextOpts)
+				compactionCtx, errCapture := archive.QueuedContext(writerFollowupCtx, consumedPayload)
+				if errCapture == nil {
+					errCapture = archive.Advance(writerFollowupCtx, false)
+				}
+				if errCapture != nil {
+					fail(errCapture)
+					return false
+				}
+				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(compactionCtx, auth, nextReq, nextOpts)
 				if errCompact != nil {
 					if streamCtx.Err() != nil {
 						return false
@@ -616,6 +625,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 			payload = frameCodexWebsocketRequestBody(prepared.clientBody)
+			archiveCtx, errCapture := archive.QueuedContext(streamCtx, consumedPayload)
+			if errCapture != nil {
+				fail(errCapture)
+				return false
+			}
 			metadataMu.Lock()
 			if len(pending) >= 16 {
 				metadataMu.Unlock()
@@ -633,9 +647,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				fail(fmt.Errorf("websocket credential is no longer enabled"))
 				return false
 			}
-			helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
+			if errCapture = helps.RecordAPIWebsocketRequest(archiveCtx, e.cfg, helps.UpstreamRequestLog{
 				URL: initial.wsURL, Method: "WEBSOCKET", Body: prepared.sessionInstructions.LogBody(payload), Provider: e.Identifier(), AuthID: auth.ID,
-			})
+			}, payload); errCapture != nil {
+				fail(errCapture)
+				return false
+			}
 			if !sess.beginDuplexCreate(conn) {
 				extendCodexWebsocketReadDeadline(conn)
 			}
@@ -794,7 +811,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						fail(fmt.Errorf("websocket credential is no longer enabled"))
 						return
 					}
-					helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
+					if errCapture := archive.Control(streamCtx, message.Payload, payload); errCapture != nil {
+						fail(errCapture)
+						return
+					}
+					helps.RecordAPIWebsocketRequest(archive.WithoutTurn(streamCtx), e.cfg, helps.UpstreamRequestLog{
 						URL: initial.wsURL, Method: "WEBSOCKET", Body: payload, Provider: e.Identifier(), AuthID: auth.ID,
 					})
 					if !sess.beginDuplexSteer(conn) {
@@ -1012,6 +1033,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if !establishing {
+					if errCapture := archive.Advance(ctx, automatic); errCapture != nil {
+						send(cliproxyexecutor.StreamChunk{Err: errCapture})
+						return
+					}
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.Upstream.ObserveWebsocket(initial.wsURL)
 					reporter.SetCodexWebsocketMetadata(current.clientBody)
@@ -1026,7 +1051,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				outputFallback = nil
 			}
 			observeCodexTokenEvent(reporter, payload)
-			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
+			logCtx := ctx
+			deferredCapture := eventType == "error" || eventType == "response.failed"
+			if deferredCapture {
+				logCtx = archive.WithoutTurn(ctx)
+			}
+			helps.AppendCodexAPIWebsocketResponse(logCtx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			// Steering acknowledgements, pending notifications and failures are opaque:
 			// preserve their IDs, input, sequence numbers and event types byte-for-byte.
@@ -1083,6 +1113,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// Account health is independent of which queued request failed.
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
+					archive.ProviderData(ctx, payload, true)
 					reporter.PublishFailure(ctx, credentialErr)
 					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
@@ -1091,6 +1122,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 			}
 			eventPrepared, eventReporter := current, reporter
+			eventCtx := ctx
 			if !isInitialResponse && (eventType == "response.failed" || eventType == "error") {
 				failedID := ojson.GetBytesNoCopy(payload, "response.id").String()
 				if failedID == "" {
@@ -1104,7 +1136,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				ambiguous := failedID == "" && ((len(pending) > 0 && responseActive) || len(unacknowledgedSteers) > 0)
 				if len(pending) > 0 && !currentFailure && !ambiguous {
 					eventPrepared, pending = pending[0], pending[1:]
-					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+					eventCtx = archive.RejectedContext(followupCtx)
+					eventReporter = helps.NewExecutorUsageReporter(eventCtx, e, req.Model, auth)
 					eventReporter.Upstream.ObserveWebsocket(initial.wsURL)
 					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
 					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
@@ -1117,6 +1150,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if ambiguous {
+					archive.Current(ctx).Gap("ambiguous_websocket_failure")
 					// Without a response ID, assigning this failure could corrupt
 					// either request. Preserve the event and fail the socket without
 					// guessing a scope, replaying input, or cooling the credential.
@@ -1127,6 +1161,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					return
 				}
+			}
+			if deferredCapture {
+				archive.ProviderData(eventCtx, payload, true)
 			}
 			restoreMultiAgent := !eventPrepared.multiAgentV2Conflict && (eventPrepared.optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgent)

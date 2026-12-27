@@ -1,0 +1,259 @@
+# Local conversation archive
+
+This opt-in archive runs on the same Linux machine as the proxy. It uses the
+existing SQLite driver, the local filesystem and a background writer. It adds
+no database server, TCP listener, remote account or subscription. The Insights
+database, its viewer credentials and its retention policy are independent.
+
+**Recording defaults to off.** Choose who may be recorded, how long to keep
+content and who is allowed to read it before enabling the feature. Treat the
+entire archive, including backups and metadata, as confidential.
+
+## What is stored
+
+A turn has a generated ID. Its ordered events distinguish the incoming client
+request, the translated provider request, decoded provider response, the
+content successfully written to the client, usage reports, gaps and completion.
+An authenticated WebSocket can carry several turns. Provider retries keep
+their own request ordinals. Distinct billed attempts use the same execution
+UUIDs as the proxy's usage reporters. A retry following an encoding rejection
+references the same business payload and has one usage report.
+
+- Exact, keyed block identities let different clients in **one approved data
+  domain** reuse matching content. Use separate archive directories and keys
+  for different owners or retention boundaries. Never combine unrelated
+  tenants just to improve compression.
+- Text, tool results and decoded base64 media are separate from the surrounding
+  structure. Long values use content-defined chunks. A tree of ordered
+  references shares unchanged history, including suffixes after an edit.
+  Repeated messages retain every occurrence. Matching text never establishes
+  a parent. The lineage view distinguishes explicit, missing and ambiguous
+  response links.
+- The recorder joins supported stream deltas by response and output location,
+  then screens the combined text for secrets. It stores each event's slice of
+  the text and compresses the event structure in pages of up to 256 events.
+  Redaction markers distinguish omissions from empty text. Content replay
+  preserves JSON values, array order, meaningful text whitespace and Unicode.
+  JSON spacing, object member order, base64 line wrapping, HTTP framing and
+  packet timing can differ.
+- The archive counts every reported use even when no new content is written.
+  The provider's normalized breakdown includes uncached input, cache reads and
+  writes, output, reasoning, unclassified and total tokens, with quality and
+  schema version. Reasoning is a subset of output when classified that way.
+  Unknown usage stays NULL. Never add the reasoning subset to the total.
+- This records visible data and usage from new requests. Hidden token IDs,
+  private model state, provider-only history and past conversations cannot be
+  reconstructed from Insights. Provider caching and archive reuse are
+  independent.
+
+The supported capture points are authenticated inference POST routes in
+`sdk/api/handlers/archive.go`, Responses WebSocket turns, and JSON frames
+on the direct realtime and sideband relays. The integration suite exercises
+Claude Messages, Responses, compact, Chat Completions and Responses WebSockets.
+Other protocols that bypass those handlers or the shared provider hooks may
+have fewer views. Media sent over a separate peer connection is invisible.
+Binary WebSocket frames, non-JSON payloads including multipart uploads,
+over-limit views and malformed streams can produce explicit gaps. A
+successful socket write does not prove the user received or read the output.
+
+## Configuration and safe startup
+
+Build both commands from the same revision with the repository's Go toolchain.
+
+```sh
+go build -o cli-proxy-api ./cmd/server
+go build -o stand-in-archive ./cmd/stand-in-archive
+./stand-in-archive help
+```
+
+Use the proxy service identity, an owner-only directory outside the checkout
+and a local filesystem that supports durable file and directory synchronization.
+The service account needs no administrative privileges. An encrypted volume
+also protects searchable metadata, SQLite temporary files and swap. The
+application encrypts content blocks, event payloads and the queue. Routing
+labels, usage, timestamps, statuses, keyed IDs, block sizes and relationships
+remain queryable. Restrict filesystem access to the service identity and
+authorized operators. Direct filesystem or database access can bypass the CLI
+audit trail.
+
+Supply secrets through the service's protected secret-injection mechanism.
+Use independent cryptographically random 32-byte keys. Do not use a real API
+key as an archive key. Keep recovery copies separate from the data. Never put
+keys, raw client or session identifiers, transcripts or an export in the
+checkout, a shell command line, service logs, or shared documentation. Use
+only archive-generated turn UUIDs or keyed digests as command arguments.
+
+Every setting below has the prefix `STANDIN_ARCHIVE_`.
+
+| Setting | Meaning |
+| --- | --- |
+| `MODE` | `off` by default. `measure` only reports aggregate counters. `record` enables local persistence. |
+| `DOMAIN_KEY` | Stable 64-hex-character HMAC key for this privacy domain. |
+| `KEYS` | Comma-separated `version=64-hex-character-key` entries. Positive integer versions, highest version writes. Keep prior keys until rotation and backup checks finish. |
+| `CLIENTS` | Required comma-separated client fingerprints. Unlisted or unauthenticated callers are excluded. |
+| `EXCLUDE_SESSIONS` | Optional comma-separated fingerprints of normalized session identities. Excludes matching sessions and parent or root identities recognized by the extractor. |
+| `PAUSE_FILE` | Required absolute path. If the file exists or cannot be checked, new turns are skipped. |
+| `DIR` | Required absolute path for recording and administration. Use one dedicated directory per instance. |
+| `STREAM_POLICY` | Recording requires explicit `buffered` acceptance. See the failure policy below. |
+| `BODY_MIB` | 16 by default. Per-view budget, from 1 to 32 MiB. |
+| `BUFFER_MIB` | 128 by default. Shared stream and construction budget. Must be at least twice the body limit. Additional heap is used by the proxy, bounded caches, codec, SQLite and writer. |
+| `CACHE_MIB` | SQLite page cache target, 16 by default. Range 2 to 1024 MiB. Increase only after measuring I/O and memory pressure. |
+| `SPOOL_MIB` | 1024 by default. Local queue budget, minimum 64 MiB, including room for recovery. |
+| `MAX_MIB` | 32768 by default. Archive directory high-water mark. Use a filesystem quota for a hard storage boundary. |
+| `MIN_FREE_MIB` | 20480 by default. Keep this much space available for the OS, other services and maintenance. Minimum 1024 MiB. |
+
+1. With keys injected, use `stand-in-archive fingerprint client` or
+   `stand-in-archive fingerprint session`. Pipe one exact authenticated
+   principal or normalized session ID to standard input from an approved
+   secret source. Only the resulting digest goes into the selector list.
+2. Start with `MODE=measure` and an allowlisted synthetic client. No archive
+   directory is required. Every minute the process reports cumulative traffic,
+   token usage, omissions, redactions, estimated unique text and media bytes,
+   and estimated pack size. Look for `operation="conversation_archive"` in
+   the service log. Counters reset on process restart. The bounded cache
+   can count evicted data again. Measure actual disk growth in a pilot.
+3. After approval, set `DIR` and run `stand-in-archive init` as the service
+   identity. It creates `archive.sqlite3` and binds `packs/` to that database.
+   Use mode 0700 for directories and 0600 for files on Linux. A wrong domain,
+   missing keys, mismatched packs or a second writer must be investigated.
+4. Configure the enrolled proxy with `MODE=record` and
+   `STREAM_POLICY=buffered`. The next approved start creates the encrypted
+   `spool/` and starts a single in-process writer. No second service is needed.
+   Check `stand-in-archive stats`, observed latency, available disk and memory,
+   and reconcile execution IDs and token totals against Insights.
+5. A client can set the `X-Standin-Private` request header or supply it during
+   WebSocket upgrade to opt out. A socket remains excluded after an excluded
+   turn. Reconnect for a new session. The pause switch affects new turns.
+   Existing turns can finish. Use `MODE=off` on the next approved start to
+   disable the recorder entirely. Preserve the spool.
+
+No HTTP authentication headers, cookies or management traffic are selected
+as input. Screening removes recognized sensitive fields, credential patterns
+and signed URLs before durable storage. Detectors cannot recognize every
+secret in arbitrary prompts, attachments or tool data. Use the private
+header for sensitive work. Keep full diagnostic request logging disabled.
+
+## Durability, pressure and recovery
+
+The local journal consists of rotating segments with checksums, sequence
+numbers and authenticated encryption. The queue reserves completion space
+and keeps an encrypted checkpoint of acknowledged blocks and open turns.
+A request may reference earlier journal data. A provider dispatch flushes
+the preceding input records together. The completion record flushes the
+response views and accounting together. Overlapping turns may share a flush.
+The reader only consumes a durable prefix. The worker writes new frames to
+append-only pack files, syncs them and commits references and per-turn
+sequence numbers in a SQLite transaction with WAL and full synchronization.
+Only then may the journal reclaim a segment. A lost acknowledgment replays
+the same event IDs without adding a second billed execution.
+
+**Buffered streaming has a crash window.** While a response is in flight the
+recorder holds bounded data in memory to screen text across fragment
+boundaries. The proxy may already have delivered output when a crash occurs.
+Unflushed output or usage can be lost. On recovery the recorder marks known
+unfinished turns interrupted. This is not a guarantee of per-token durability.
+The last successful write count describes bytes accepted by the local writer.
+For an incomplete JSON event, the last complete events are replayable and a
+gap records the omission. The recorder never falls back to plaintext logging.
+
+When local admission or journal storage fails, enrolled traffic can receive
+HTTP 503, a closed socket or cancellation. Other exclusions still apply.
+A failed SQLite commit leaves the batch queued for retry. Monitor the minute
+counters for queue bytes, high-water mark, pending records, active turns,
+gaps, redactions, buffered bytes and archive pressure. A missing key,
+checksum error or invalid sequence requires investigation. Never truncate or
+remove the queue manually. Only an incomplete final write is automatically
+trimmed during recovery.
+
+Keep space for journal segments, SQLite WAL, backups and pack rewrites.
+Directory size is sampled, so do not set the guard equal to physical capacity.
+The recorder also checks the filesystem's available space on admission and
+before committing new data. If a guard trips, pause recording and recover
+space before restarting. An operator can temporarily raise the configured
+directory threshold for an offline drain if physical headroom allows it.
+No automatic expiration policy is enabled.
+
+## Local administration
+
+Run commands under the service identity with the same directory and keys.
+The CLI emits safe errors and writes JSONL exports to standard output. Pipe
+authorized exports directly into protected storage. Each export is audited.
+Check the exit status before using the output. A failed or interrupted
+export can leave partial results. Stats and exports read a consistent SQLite
+snapshot while the writer continues to commit. A long-running reader can
+delay WAL reclamation, so monitor free space during large reads.
+Use read-only access to the local SQLite metadata only for authorized reporting.
+The `archive_turns.id` column is the turn UUID. Join `archive_executions`
+using the integer `turn_id`. Use `archive_lineage` with the turn UUID to
+look up an explicit response parent or identify missing or ambiguous ancestry.
+Timestamps ending in `_us` are Unix microseconds.
+
+| Command | Effect |
+| --- | --- |
+| `stats` | Reports aggregate counts, unknown usage, tokens, database bytes, live pack bytes, directory bytes and remaining free space. |
+| `recent` | Lists the latest 50 turn UUIDs with time, keyed session, route, transport, outcome and gap count. |
+| `export TURN_UUID` | Replays the selected turn in order after verifying identities and authenticated frames. |
+| `drain` | With the recorder stopped, recovers open turns and commits the remaining queue. |
+| `verify` | Checks SQLite structure, ordering, event authentication, graph edges, pack digests and frame authentication. |
+| `delete SESSION_DIGEST` | Deletes matching turn metadata and records deletion markers atomically. |
+| `delete-turn TURN_UUID` | Removes one turn, including a turn without a session ID. |
+| `expire RFC3339` | Deletes turns started strictly before the specified timestamp. |
+| `tombstones` | Writes deleted turn UUIDs to standard output. Protect this journal independently of backups. |
+| `restore-deletions` | Reads the deletion journal from standard input and removes matching restored turns. |
+| `compact` | Invalidates the drained queue's deduplication hints, verifies data, drops unreachable blocks and rewrites affected or old-key packs. |
+
+Stop recording and run `drain` before verification, deletion, restoration
+or compaction. Those operations lock the spool. Stop the recorder even if
+the pause file exists. A paused recorder can still have work in progress.
+Deletion breaks the turn's references immediately. Other authorized turns can
+still independently contain the same content, including earlier context.
+Compaction preserves those references. Unreferenced pack files older than
+24 hours are eligible for removal on a compaction pass. Allow extra space
+for rewrites and run another pass when necessary. SQLite can reuse freed
+pages. Deleting a turn does not shrink every file immediately.
+
+**Rotation.** Stop, drain and take a consistent backup. Add a higher key
+version while retaining every old version, run `compact` and `verify`, then
+check a replay using only the new key. The stable domain key must remain
+unchanged. Retain historical keys for protected backups that still require
+them. Restore old data only into a separate, restricted directory.
+
+**Backup and restore.** After an approved stop, drain and verify. With all
+archive processes closed, take a consistent copy of the complete directory,
+including hidden files, SQLite sidecars, packs and the spool checkpoint.
+Keep an encrypted backup in an existing separate failure domain. A second
+directory on the same VM does not protect against VM loss. Keep the latest
+deletion journal separately. To restore, use an empty private directory and
+the matching keyring. Apply `restore-deletions` before allowing reads. Run
+`compact`, `verify` and authorized sample replays. Never mix a newer spool
+with an older database or a directory from a different archive.
+
+## Reproducible synthetic tests
+
+No live traffic, provider keys or external database are needed. Tests use
+temporary directories and generated content. From the repository root run
+
+```sh
+go test -count=1 -v -run 'TestStorageReplay|TestStreamPagesAndOmissions' ./internal/archive
+go test -race -count=1 ./internal/archive
+STANDIN_ARCHIVE_LOAD=1 go test -count=1 -v -run 'TestStoreCapacity|TestOfferedLoad|TestJournalLatency' ./internal/archive
+STANDIN_ARCHIVE_SCALE=1 go test -count=1 -timeout 15m -v -run '^TestBillionTokenAccounting$' ./internal/archive
+```
+
+The replay fixture contains 512 messages in about 949 KB of JSON. Repeating
+the history adds zero new content blocks. In the fixture an append, an
+earlier edit and a fork each add less than 8 KiB of encrypted block payloads.
+This excludes 36-byte pack headers, SQLite, journal and backup costs.
+The capacity test measures these layers separately for 320 synthetic
+turns. The paced test offers 30 turns per second with changed tails and an
+active writer. Its first-byte measurements cover the local capture code and
+a synthetic response, without network or model latency. Run on representative
+storage before sizing retention. Measure real daily growth with an approved
+pilot. Provider cache ratios alone cannot predict disk usage.
+
+The optional scale test replays 5,000 synthetic 4 MB requests with the same
+long history, a changing tail and 128 response deltas per turn. It checks
+4,900,720,000 simulated provider tokens against the in-process counters,
+the execution table and the CLI statistics. It also verifies the graph and
+exports the final turn. This intentionally high-reuse workload exercises
+64-bit accounting. It cannot predict storage for unrelated prompts or media.
