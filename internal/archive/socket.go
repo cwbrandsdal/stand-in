@@ -84,7 +84,7 @@ func (s *Socket) Control(input, upstream []byte) error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
+	if t.closed || t.storageLost {
 		return nil
 	}
 	write := func(kind string, p []byte) error {

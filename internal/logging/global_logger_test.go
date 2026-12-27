@@ -28,12 +28,14 @@ func TestLogFormatterArchiveCounters(t *testing.T) {
 	entry := log.NewEntry(log.New())
 	entry.Data = log.Fields{"operation": "conversation_archive", "turns": 5000, "tokens": int64(4900720000),
 		"archive_blocked": false, "estimated_pack_bytes": int64(1234), "queue_bytes": 42, "queue_records": 3,
+		"archive_skipped": int64(16), "archive_interrupted": int64(2), "journal_broken": true,
 		"provider_in": "private", "unlisted": 999}
 	line, err := (&LogFormatter{}).Format(entry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"turns=5000", "tokens=4900720000", "estimated_pack_bytes=1234", "queue_bytes=42", "queue_records=3", "archive_blocked=false"} {
+	for _, want := range []string{"turns=5000", "tokens=4900720000", "estimated_pack_bytes=1234", "queue_bytes=42", "queue_records=3",
+		"archive_blocked=false", "archive_skipped=16", "archive_interrupted=2", "journal_broken=true"} {
 		if !strings.Contains(string(line), want) {
 			t.Fatalf("missing counter %s", want)
 		}

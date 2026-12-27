@@ -156,22 +156,41 @@ The last successful write count describes bytes accepted by the local writer.
 For an incomplete JSON event, the last complete events are replayable and a
 gap records the omission. The recorder never falls back to plaintext logging.
 
-When local admission or journal storage fails, enrolled traffic can receive
-HTTP 503, a closed socket or cancellation. Other exclusions still apply.
-A failed SQLite commit leaves the batch queued for retry. Monitor the minute
-counters for queue bytes, high-water mark, pending records, active turns,
-gaps, redactions, buffered bytes and archive pressure. A missing key,
-checksum error or invalid sequence requires investigation. Never truncate or
-remove the queue manually. Only an incomplete final write is automatically
-trimmed during recovery.
+**Proxy traffic continues when the archive fills up.** The directory limit,
+free-space reserve, journal budget, SQLite full errors and filesystem space
+or quota errors suspend capture. HTTP and socket traffic continue, including
+provider retries and responses already in flight. The recorder tries to save
+usage and an interrupted marker for a partially recorded turn. Skipped content
+cannot be backfilled from Insights. No automatic expiry or deletion runs.
+
+The worker retains uncommitted batches and retries with backoff up to one
+minute, even when a disk guard blocked startup with an empty queue. Recording
+resumes for new requests when the guard clears and the writer can commit.
+A socket that skipped admission stays excluded until reconnect because later
+frames can refer to private state. Keep the manual pause in place if capture
+must remain disabled after freeing space.
+
+Check the minute reports for `archive_blocked`, `journal_broken`, queue bytes,
+pending records, active turns, gaps and redactions. The cumulative counters
+`archive_skipped` and `archive_interrupted` count admissions bypassed for
+capacity and started turns that lost data to capacity, respectively. They
+reset on restart. A suppressed socket can carry further uncounted turns.
+Do not use these counters as a complete list of missing conversations.
+
+If a physical write or sync fails on the journal, the recorder stops appending
+to protect its last valid prefix. If there is no room to open storage at
+startup, the proxy logs the condition and starts without a recorder. In
+either case, recover space, then restart the proxy and verify recording.
+Missing keys, lock conflicts, corruption and unrelated I/O errors still
+require investigation and can prevent startup or interrupt requests. Never
+truncate or remove the queue manually. Recovery trims only an incomplete
+final write.
 
 Keep space for journal segments, SQLite WAL, backups and pack rewrites.
-Directory size is sampled, so do not set the guard equal to physical capacity.
-The recorder also checks the filesystem's available space on admission and
-before committing new data. If a guard trips, pause recording and recover
-space before restarting. An operator can temporarily raise the configured
-directory threshold for an offline drain if physical headroom allows it.
-No automatic expiration policy is enabled.
+Directory size is sampled. The free-space check runs on admission and before
+committing data. Keep both guards well below physical capacity because a
+full shared filesystem can affect the OS, Insights and other proxy functions.
+Raise the configured directory threshold only with sufficient disk headroom.
 
 ## Local administration
 
@@ -310,6 +329,7 @@ temporary directories and generated content. From the repository root run
 
 ```sh
 go test -count=1 -v -run 'TestStorageReplay|TestStreamPagesAndOmissions' ./internal/archive
+go test -count=1 -v -run 'Test.*(Full|Capacity|ArchiveRealHandlers)' ./internal/archive
 go test -race -count=1 ./internal/archive
 STANDIN_ARCHIVE_LOAD=1 go test -count=1 -v -run 'TestStoreCapacity|TestOfferedLoad|TestJournalLatency' ./internal/archive
 STANDIN_ARCHIVE_SCALE=1 go test -count=1 -timeout 15m -v -run '^TestBillionTokenAccounting$' ./internal/archive

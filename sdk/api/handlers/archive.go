@@ -17,7 +17,7 @@ func ServeInference(c *gin.Context) {
 	req := c.Request
 	recorder := archive.FromContext(req.Context())
 	route := c.FullPath()
-	if recorder == nil || req.Method != http.MethodPost || !archiveRoute(route) || !recorder.Eligible(req) {
+	if recorder == nil || req.Method != http.MethodPost || !archiveRoute(route) || !recorder.CanBegin(req) {
 		c.Next()
 		return
 	}

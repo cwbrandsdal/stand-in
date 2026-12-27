@@ -3,7 +3,6 @@ package archive
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -236,7 +235,7 @@ func TestBudgetsRetriesAndPartialDelivery(t *testing.T) {
 		t.Fatal("omission or retry", gaps, reports, requests, r.used.Load())
 	}
 	r.queue.limit = 1
-	if _, err := r.Begin(req, "/v1/messages", "http", []byte(`{}`)); !errors.Is(err, errFull) {
-		t.Fatal("queue admission", err)
+	if turn, err := r.Begin(req, "/v1/messages", "http", []byte(`{}`)); err != nil || turn != nil || r.stats.skipped != 1 {
+		t.Fatal("full queue should skip capture only", err)
 	}
 }

@@ -6,8 +6,47 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
+
+var capacityErrors = []error{errFull, syscall.ENOSPC, syscall.EDQUOT}
+
+// Only capacity errors may suspend a configured recorder at startup.
+// Bad keys, damaged archives and lock conflicts must still fail validation.
+func capacityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range capacityErrors {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	var sqlErr *sqlite.Error
+	return errors.As(err, &sqlErr) && sqlErr.Code()&0xff == sqlite3.SQLITE_FULL
+}
+
+// SQLite can report failure to create or extend the WAL sidecars as an
+// I/O error instead of SQLITE_FULL. Require independent evidence of ENOSPC.
+func storageCapacityError(err error, root string) bool {
+	if capacityError(err) {
+		return true
+	}
+	var sqlErr *sqlite.Error
+	if !errors.As(err, &sqlErr) {
+		return false
+	}
+	switch sqlErr.Code() {
+	case sqlite3.SQLITE_IOERR_SHMSIZE, sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR_WRITE, sqlite3.SQLITE_IOERR_TRUNCATE:
+		free, errFree := diskFree(root)
+		return errFree == nil && free == 0
+	}
+	return false
+}
 
 func checkPrivate(path string) error {
 	info, err := os.Lstat(path)

@@ -15,21 +15,22 @@ var errFull = errors.New("archive queue full")
 
 type spool struct {
 	ledger
-	confirmed            ledger
-	dir                  string
-	space                *diskBudget
-	keys                 *Keys
-	lock                 *flock.Flock
-	mu, drainMu          sync.Mutex
-	file                 *os.File
-	tail                 *segment
-	segments             []*segment
-	limit, bytes         int64
-	total, peak          int64
-	pending, active      int
-	closed, broken, full bool
-	wake                 chan struct{}
-	syncing              chan struct{}
+	confirmed       ledger
+	dir             string
+	space           *diskBudget
+	keys            *Keys
+	lock            *flock.Flock
+	mu, drainMu     sync.Mutex
+	file            *os.File
+	tail            *segment
+	segments        []*segment
+	limit, bytes    int64
+	total, peak     int64
+	pending, active int
+	closed, full    bool
+	broken          error
+	wake            chan struct{}
+	syncing         chan struct{}
 }
 
 func openSpool(path string, limit int64, k *Keys) (*spool, error) {
@@ -80,14 +81,18 @@ func (q *spool) appendFrame(e event, content blocks, barrier bool) error {
 
 var errRotating = errors.New("archive journal rotation in progress")
 
+func (q *spool) atCapacityLocked() bool {
+	return q.full || q.space != nil && q.space.blocked.Load() || capacityError(q.broken)
+}
+
 func (q *spool) appendLocked(e event, content blocks) error {
-	if q.broken || q.closed {
+	if q.broken != nil {
+		return q.broken
+	}
+	if q.closed {
 		return errCorrupt
 	}
-	if q.full && e.Kind == clientRequest {
-		return errFull
-	}
-	if q.space != nil && e.Kind == clientRequest && q.space.blocked.Load() {
+	if e.Kind == clientRequest && q.atCapacityLocked() {
 		return errFull
 	}
 	previous, open := q.open[e.Turn]
@@ -121,11 +126,19 @@ func (q *spool) appendLocked(e event, content blocks) error {
 	}
 	if e.Kind != finish && e.Kind != gap && e.Kind != accounting {
 		if err = q.space.headroom(n + reserved); err != nil {
+			if capacityError(err) {
+				q.space.blocked.Store(true)
+				// An empty queue has no traffic to wake the recovery probe.
+				select {
+				case q.wake <- struct{}{}:
+				default:
+				}
+			}
 			return err
 		}
 	}
 	if err = q.write(frame); err != nil {
-		q.broken = true
+		q.broken = err
 		return err
 	}
 	q.advance(e, content)
@@ -149,8 +162,8 @@ func (q *spool) waitLocked() {
 // the in-flight flush, and the reader sees only its original byte boundary.
 func (q *spool) publishLocked(s *segment, goal int64) error {
 	for s.durable < goal {
-		if q.broken {
-			return errCorrupt
+		if q.broken != nil {
+			return q.broken
 		}
 		if q.syncing != nil {
 			q.waitLocked()
@@ -167,7 +180,7 @@ func (q *spool) publishLocked(s *segment, goal int64) error {
 		close(q.syncing)
 		q.syncing = nil
 		if err != nil {
-			q.broken = true
+			q.broken = err
 			return err
 		}
 		q.publishedLocked(end)
@@ -193,7 +206,7 @@ func (q *spool) close() error {
 		q.file = nil
 	}
 	q.mu.Unlock()
-	if !q.broken {
+	if q.broken == nil {
 		err = errors.Join(err, q.reclaim(true))
 	}
 	return errors.Join(err, q.lock.Close())

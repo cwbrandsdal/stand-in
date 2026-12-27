@@ -108,7 +108,23 @@ type counters struct {
 	mu                                                                              sync.Mutex
 	known                                                                           map[ID]uint32
 	turns, requests, streams, executions, tokens, gaps, redactions                  int64
+	skipped, interrupted                                                            int64
 	incoming, outgoing, providerIn, providerOut, uniqueText, uniqueMedia, encrypted int64
+}
+
+func (r *Recorder) noteCapacityLoss(started bool) {
+	c := &r.stats
+	c.mu.Lock()
+	first := c.skipped+c.interrupted == 0
+	if started {
+		c.interrupted++
+	} else {
+		c.skipped++
+	}
+	c.mu.Unlock()
+	if first {
+		log.WithField("operation", "conversation_archive").Warn("archive: storage full, continuing proxy traffic without complete recording")
+	}
 }
 
 func (r *Recorder) observe(e event, added blocks) {
@@ -175,6 +191,9 @@ func (r *Recorder) report() {
 		fields["unique_text_bytes"] = c.uniqueText
 		fields["unique_media_bytes"] = c.uniqueMedia
 		fields["estimated_pack_bytes"] = c.encrypted
+	} else {
+		fields["archive_skipped"] = c.skipped
+		fields["archive_interrupted"] = c.interrupted
 	}
 	c.mu.Unlock()
 	if r.queue != nil {
@@ -184,10 +203,11 @@ func (r *Recorder) report() {
 		fields["journal_written_bytes"] = r.queue.total
 		fields["queue_records"] = r.queue.pending
 		fields["active_turns"] = r.queue.active
+		fields["archive_blocked"] = r.queue.atCapacityLocked()
+		fields["journal_broken"] = r.queue.broken != nil
 		r.queue.mu.Unlock()
 		if r.store != nil {
 			fields["archive_bytes"] = r.store.space.bytes.Load()
-			fields["archive_blocked"] = r.store.space.blocked.Load()
 		}
 	}
 	log.WithFields(fields).Info("archive: aggregate counters")
@@ -234,18 +254,13 @@ func StartFromEnv(ctx context.Context) (*Recorder, error) {
 		if env("STREAM_POLICY") != "buffered" {
 			return nil, errors.New("archive requires explicit buffered stream policy")
 		}
-		r.store, err = storeFromEnv(ctx, keys, false)
-		if err != nil {
+		if err = r.openStorage(ctx); err != nil {
+			if storageCapacityError(err, env("DIR")) {
+				log.WithFields(log.Fields{"operation": "conversation_archive", "archive_blocked": true}).Error("archive: no space to open storage, proxy running without recording until restart")
+				return nil, nil
+			}
 			return nil, err
 		}
-		if err = r.store.space.check(2 << 20); err != nil {
-			return nil, errors.Join(err, r.store.Close())
-		}
-		r.queue, err = spoolFromEnv(keys)
-		if err != nil {
-			return nil, errors.Join(err, r.store.Close())
-		}
-		r.queue.space = r.store.space
 	}
 	run, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
@@ -268,6 +283,25 @@ func StartFromEnv(ctx context.Context) (*Recorder, error) {
 		}
 	}()
 	return r, nil
+}
+
+func (r *Recorder) openStorage(ctx context.Context) error {
+	store, err := storeFromEnv(ctx, r.keys, false)
+	if err != nil {
+		return err
+	}
+	// Keep the worker alive at the high-water mark, even with an empty
+	// journal. It will recheck space before admitting new recordings.
+	if err = store.space.check(2 << 20); err != nil && !capacityError(err) {
+		return errors.Join(err, store.Close())
+	}
+	q, err := spoolFromEnv(r.keys)
+	if err != nil {
+		return errors.Join(err, store.Close())
+	}
+	q.space = store.space
+	r.queue, r.store = q, store
+	return nil
 }
 
 func (r *Recorder) Close() error {

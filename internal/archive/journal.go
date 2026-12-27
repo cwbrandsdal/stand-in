@@ -304,7 +304,7 @@ func (q *spool) syncLocked() error {
 		return nil
 	}
 	if err := syncData(q.file); err != nil {
-		q.broken = true
+		q.broken = err
 		return err
 	}
 	q.publishedLocked(q.tail.size)

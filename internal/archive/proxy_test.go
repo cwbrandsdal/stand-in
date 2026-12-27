@@ -119,7 +119,15 @@ func TestArchiveConsentBoundary(t *testing.T) {
 }
 
 func TestArchiveRealHandlers(t *testing.T) {
+	t.Run("recording", func(t *testing.T) { testArchiveRealHandlers(t, false) })
+	t.Run("full", func(t *testing.T) { testArchiveRealHandlers(t, true) })
+}
+
+func testArchiveRealHandlers(t *testing.T, full bool) {
 	r := archive.Fixture(t)
+	if full {
+		r.FillFixture()
+	}
 	router := testRouter(t, r)
 	var requestID atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -243,6 +251,12 @@ data: {"type":"response.completed","response":{"id":"resp_%[1]d","model":"archiv
 	_ = conn.Close()
 	<-completed
 	records := r.ReplayFixture(t)
+	if full {
+		if len(records) != 0 {
+			t.Fatalf("blocked archive stored %d events", len(records))
+		}
+		return
+	}
 	byTurn := make(map[string]map[string]archive.TestRecord)
 	for _, rec := range records {
 		if bytes.Contains(rec.Content, []byte("local-credential-never-archive")) {

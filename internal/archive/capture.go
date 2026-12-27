@@ -78,6 +78,7 @@ type Turn struct {
 	downstream              wire
 	responseID              string
 	failed, closed, partial bool
+	storageLost             bool
 	status                  int
 	cancel                  context.CancelFunc
 }
@@ -126,6 +127,24 @@ func (r *Recorder) Eligible(req *http.Request) bool {
 	return r != nil && req != nil && len(req.Header.Values("X-Standin-Private")) == 0 && r.allowed(usage.APIKeyFromContext(req.Context()))
 }
 
+// CanBegin also runs before HTTP body buffering, so a full archive adds
+// no body copies. The journal checks admission again at the actual append.
+func (r *Recorder) CanBegin(req *http.Request) bool {
+	if !r.Eligible(req) {
+		return false
+	}
+	if q := r.queue; q != nil {
+		q.mu.Lock()
+		full := q.atCapacityLocked()
+		q.mu.Unlock()
+		if full {
+			r.noteCapacityLoss(false)
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Recorder) Begin(req *http.Request, route, transport string, body []byte) (*Turn, error) {
 	return r.begin(req, route, transport, body, int64(len(body)), nil)
 }
@@ -137,7 +156,7 @@ func (r *Recorder) BeginOversize(req *http.Request, route string, n int64) (*Tur
 }
 
 func (r *Recorder) begin(req *http.Request, route, transport string, body []byte, received int64, omitted error) (*Turn, error) {
-	if !r.Eligible(req) {
+	if !r.CanBegin(req) {
 		return nil, nil
 	}
 	b := r.builder(len(body))
@@ -186,7 +205,7 @@ func (r *Recorder) begin(req *http.Request, route, transport string, body []byte
 		e.Outcome = "unsupported_input"
 		b.added = nil
 	}
-	if err := t.commit(e, b); err != nil {
+	if err := t.commit(e, b); err != nil || t.storageLost {
 		return nil, err
 	}
 	if b.err != nil {
@@ -199,6 +218,11 @@ func (r *Recorder) begin(req *http.Request, route, transport string, body []byte
 }
 
 func (t *Turn) commit(e event, b *builder) error {
+	// Only use the reserved accounting and completion space after a loss.
+	// Never publish cache entries for payloads that did not reach the queue.
+	if t.storageLost && e.Kind != finish && e.Kind != accounting {
+		return nil
+	}
 	e.ID = uuid.NewString()
 	e.Time = time.Now().UTC()
 	e.Turn = t.id
@@ -212,10 +236,15 @@ func (t *Turn) commit(e event, b *builder) error {
 		barrier := e.Kind == providerRequest || e.Kind == finish || e.Kind == gap ||
 			e.Kind == clientRequest && e.Transport != "http" || e.Kind == accounting && t.closed
 		if err := q.appendFrame(e, content, barrier); err != nil {
-			t.failed = true
-			if !errors.Is(err, errFull) {
-				t.r.broken.Store(true)
+			if capacityError(err) {
+				if !t.storageLost {
+					t.storageLost = true
+					t.r.noteCapacityLoss(t.seq != 0)
+				}
+				return nil
 			}
+			t.failed = true
+			t.r.broken.Store(true)
 			if t.cancel != nil {
 				t.cancel()
 			}
@@ -331,6 +360,9 @@ func Provider(ctx context.Context, provider string, body []byte, writer io.Write
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.storageLost {
+		return nil
+	}
 	if t.closed || t.failed {
 		return errFull
 	}
@@ -374,6 +406,9 @@ func EncodingRetry(ctx context.Context, status int) error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.storageLost {
+		return nil
+	}
 	if t.closed || t.failed {
 		return errFull
 	}
@@ -406,7 +441,7 @@ func ProviderData(ctx context.Context, p []byte, frame bool) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || t.failed {
+	if t.closed || t.failed || t.storageLost {
 		return
 	}
 	t.upstream.attempted += int64(len(p))
@@ -428,7 +463,9 @@ func (t *Turn) Delivered(p []byte, n int, err error, frame bool) {
 	if err != nil || n != len(p) {
 		t.partial = true
 	}
-	t.downstream.add(t.r, p[:n], frame, false)
+	if !t.storageLost {
+		t.downstream.add(t.r, p[:n], frame, false)
+	}
 }
 
 func (t *Turn) flush(kind string, w *wire) {
@@ -436,6 +473,9 @@ func (t *Turn) flush(kind string, w *wire) {
 		return
 	}
 	defer func() { t.r.release(w.held); *w = wire{} }()
+	if t.storageLost {
+		return
+	}
 	e := event{Kind: kind, Request: t.request, Execution: t.execution, Bytes: w.attempted, Written: w.written}
 	if kind == providerResponse {
 		e.Status = t.status
@@ -517,7 +557,7 @@ func (t *Turn) Finish(status int, cancelled bool) {
 	}
 	outcome := "completed"
 	switch {
-	case t.failed:
+	case t.failed || t.storageLost:
 		outcome = "interrupted"
 	case cancelled:
 		outcome = "cancelled"

@@ -6,6 +6,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func init() {
+	capacityErrors = append(capacityErrors, windows.ERROR_DISK_FULL, windows.ERROR_HANDLE_DISK_FULL, windows.ERROR_DISK_QUOTA_EXCEEDED)
+}
+
 func syncData(file *os.File) error { return file.Sync() }
 
 func diskFree(path string) (int64, error) {

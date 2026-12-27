@@ -26,6 +26,13 @@ func Fixture(t testing.TB) *Recorder {
 	return &Recorder{keys: k, queue: q, memory: 128 << 20, maxBody: 16 << 20, pause: filepath.Join(dir, "pause"), clients: map[string]bool{k.identifier("client", TestPrincipal): true}}
 }
 
+// FillFixture blocks new recordings without touching the host filesystem.
+func (r *Recorder) FillFixture() {
+	r.queue.mu.Lock()
+	defer r.queue.mu.Unlock()
+	r.queue.full = true
+}
+
 type TestRecord struct {
 	Event   event
 	Content []byte

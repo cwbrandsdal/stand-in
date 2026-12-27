@@ -87,7 +87,7 @@ var archiveCounterFields = []string{
 	"client_in", "client_out", "provider_in", "provider_out", "buffered_bytes",
 	"unique_text_bytes", "unique_media_bytes", "estimated_pack_bytes",
 	"queue_bytes", "queue_high_water_bytes", "journal_written_bytes", "queue_records",
-	"active_turns", "archive_bytes", "archive_blocked",
+	"active_turns", "archive_bytes", "archive_blocked", "archive_skipped", "archive_interrupted", "journal_broken",
 }
 
 var copilotPlanFieldOrder = []string{
