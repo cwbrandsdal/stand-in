@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	log "github.com/sirupsen/logrus"
 )
 
-// migrate runs only under the offline journal lock. Keep the parent table in
+// migrate runs only with exclusive ownership of the writer. Keep the parent table in
 // place so foreign keys stay enforced and no edge or event can be cascaded
 // away. SQLite 3.53+ (bundled) can enforce NOT NULL after the backfill.
 func (s *Store) migrate(ctx context.Context) error {
@@ -74,4 +76,41 @@ func (s *Store) migrate(ctx context.Context) error {
 		s.version = schemaVersion
 	}
 	return err
+}
+
+// The single writer owns the database throughout the upgrade. New requests
+// can append to the normal encrypted journal. If conversion fails, resume
+// delivery against whichever schema committed. Never restore a stale spool.
+func (s *Store) upgradeBeforeDelivery(ctx context.Context, queueLimit int64) {
+	logger := log.WithField("operation", "conversation_archive")
+	var size int64
+	if err := s.db.QueryRowContext(ctx, "SELECT page_size*page_count FROM pragma_page_size,pragma_page_count").Scan(&size); err != nil ||
+		s.space.check(3*size+queueLimit+64<<20) != nil {
+		logger.Warn("archive: migration skipped, check disk budget and database")
+		return
+	}
+	steps := []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"verify-source", s.Verify},
+		{"migrate-index", s.migrate},
+		{"reclaim-pages", func(ctx context.Context) error {
+			if err := s.space.check(2*size + queueLimit + 16<<20); err != nil {
+				return err
+			}
+			_, err := s.db.ExecContext(ctx, "VACUUM")
+			return err
+		}},
+		{"verify-result", s.Verify},
+	}
+	for _, step := range steps {
+		entry := logger.WithField("migration_step", step.name)
+		entry.Info("archive: upgrading database while buffering new records")
+		if err := step.run(ctx); err != nil {
+			entry.WithField("archive_schema", s.version).Error("archive: migration step failed, retaining committed schema and journal")
+			return
+		}
+	}
+	logger.WithField("archive_schema", s.version).Info("archive: migration verified, resuming journal delivery")
 }

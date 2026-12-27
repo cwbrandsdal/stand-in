@@ -262,6 +262,13 @@ func StartFromEnv(ctx context.Context) (*Recorder, error) {
 			return nil, err
 		}
 	}
+	// Decide before publishing the recorder. Only an explicitly requested
+	// upgrade of a drained store can defer its first journal delivery.
+	upgrade := r.store != nil && r.store.version == 1 && env("MIGRATE_ON_START") == "1"
+	if upgrade && (r.queue.pending != 0 || r.queue.active != 0) {
+		log.WithField("operation", "conversation_archive").Warn("archive: migration skipped, recovering existing journal first")
+		upgrade = false
+	}
 	run, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 	go func() {
@@ -270,7 +277,12 @@ func StartFromEnv(ctx context.Context) (*Recorder, error) {
 		defer ticker.Stop()
 		var workers sync.WaitGroup
 		if r.store != nil {
-			workers.Go(func() { _ = r.queue.ship(run, r.store, true) })
+			workers.Go(func() {
+				if upgrade {
+					r.store.upgradeBeforeDelivery(run, r.queue.limit)
+				}
+				_ = r.queue.ship(run, r.store, true)
+			})
 		}
 		for {
 			select {

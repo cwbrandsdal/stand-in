@@ -278,7 +278,11 @@ func (s *Store) Verify(ctx context.Context) error {
 		}
 		r := s.reader()
 		defer func() { err = errors.Join(err, r.close()) }()
-		rows, err := tx.QueryContext(ctx, "SELECT block_id,digest,pack,pos,frame_bytes,plain_bytes FROM "+s.locations()+" ORDER BY "+s.packColumn()+",pos")
+		// Most blocks are leaves. Prove they have no edges in the scan
+		// rather than issuing millions of separate empty child queries.
+		rows, err := tx.QueryContext(ctx, `SELECT block_id,digest,pack,pos,frame_bytes,plain_bytes,
+			EXISTS(SELECT 1 FROM archive_edges WHERE parent=block_id)
+			FROM `+s.locations()+" ORDER BY "+s.packColumn()+",pos")
 		if err != nil {
 			return err
 		}
@@ -292,7 +296,8 @@ func (s *Store) Verify(ctx context.Context) error {
 			var id []byte
 			var key int64
 			var loc location
-			if err = rows.Scan(&key, &id, &loc.pack, &loc.offset, &loc.size, &loc.plain); err != nil {
+			var hasEdges bool
+			if err = rows.Scan(&key, &id, &loc.pack, &loc.offset, &loc.size, &loc.plain, &hasEdges); err != nil {
 				return err
 			}
 			if len(id) != 32 {
@@ -305,6 +310,12 @@ func (s *Store) Verify(ctx context.Context) error {
 			b, errUnpack := unpack(raw)
 			if errUnpack != nil {
 				return errUnpack
+			}
+			if hasEdges != (len(b.refs) > 0) {
+				return errCorrupt
+			}
+			if !hasEdges {
+				continue
 			}
 			if err = checkEdges(ctx, children, key, b.refs); err != nil {
 				return err

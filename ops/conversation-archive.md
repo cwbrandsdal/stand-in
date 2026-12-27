@@ -102,6 +102,7 @@ Every setting below has the prefix `STANDIN_ARCHIVE_`.
 | `PAUSE_FILE` | Required absolute path. If the file exists or cannot be checked, new turns are skipped. |
 | `DIR` | Required absolute path for recording and administration. Use one dedicated directory per instance. |
 | `STREAM_POLICY` | Recording requires explicit `buffered` acceptance. See the failure policy below. |
+| `MIGRATE_ON_START` | Off by default. For an approved one-time upgrade only, set to `1` on one start after draining and backing up. See the queued upgrade below. |
 | `BODY_MIB` | 16 by default. Per-view budget, from 1 to 32 MiB. |
 | `BUFFER_MIB` | 128 by default. Shared stream and construction budget. Must be at least twice the body limit. Additional heap is used by the proxy, bounded caches, codec, SQLite and writer. |
 | `CACHE_MIB` | SQLite page cache target, 16 by default. Range 2 to 1024 MiB. Increase only after measuring I/O and memory pressure. |
@@ -398,6 +399,34 @@ events or remove previously stored fields.
    new traffic preserve the newer store and spool together and use a
    schema-2-compatible release for recovery. Restoring the old snapshot
    alone would lose those turns. Never mix the live and historical stores.
+
+**Queued upgrade for a busy proxy.** An alternative to keeping the entire
+proxy stopped during lengthy verification is to perform the same migration
+in the single database worker. Rehearse on an isolated copy first. Schedule
+a quiet stop, drain the old writer, check for no open turns and make a
+verified complete offline backup. Have a fallback binary that accepts both
+schemas. Budget at least three database sizes plus the journal limit and
+64 MiB of extra headroom. Estimate journal growth from differences in
+`journal_written_bytes` across the expected maintenance interval.
+
+For this path start the new proxy once with
+`STANDIN_ARCHIVE_MIGRATE_ON_START=1`. Remove the temporary setting for
+future starts. Only schema 1 with no pending journal work is eligible.
+The writer verifies the source, migrates, vacuums and verifies the result
+before delivering new records. Do not run other maintenance or long
+reports concurrently. New traffic can append to the same bounded encrypted
+journal during these steps. Reports lag until the worker catches up. If the
+journal fills, the normal capacity policy allows traffic to continue and
+recordings can be missed.
+
+Monitor `migration_step`, `archive_schema`, queue bytes, skips, gaps and
+service health. Require a successful verification message and a drained
+queue. Compare the earlier counts and replay on the new schema. If a step
+fails, the worker attempts normal delivery using the last committed layout.
+If interrupted, preserve both the database and current journal. Start a
+dual-layout binary without the temporary setting and check the schema and
+recovery before scheduling further maintenance. A failed vacuum can leave
+schema 2 committed with reusable free pages.
 
 ## Importing regular T3 Code conversations
 

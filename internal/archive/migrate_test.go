@@ -2,11 +2,13 @@ package archive
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Recreate the original table verbatim in an otherwise empty archive. The
@@ -180,6 +182,156 @@ func TestMigrationRollback(t *testing.T) {
 	}
 	if err := s.Verify(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUpgradeWhileBuffering(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+	}{
+		{"success", 2}, {"rollback", 1}, {"low-space", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			k := testKeys(t)
+			s := legacyStore(t, k)
+			q := testSpool(t, filepath.Join(filepath.Dir(s.path), "spool"), k)
+			a := testConversation(t, q, "before")
+			if err := q.ship(ctx, s, false); err != nil {
+				t.Fatal(err)
+			}
+			s.space = &diskBudget{root: filepath.Dir(s.path), limit: 512 << 20}
+			q.space = s.space
+			if tc.name == "low-space" {
+				s.space.limit = 64 << 20
+			}
+			if tc.name == "rollback" {
+				if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER fail_upgrade BEFORE INSERT ON archive_audit WHEN NEW.operation='migrate'
+     BEGIN SELECT RAISE(ABORT,'rollback'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Hold the only SQL connection while new records are encrypted and synced.
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			done := make(chan struct{})
+			go func() { defer close(done); s.upgradeBeforeDelivery(ctx, q.limit) }()
+			b := testConversation(t, q, "during")
+			if q.pending != 2 || q.active != 0 {
+				t.Fatal("journal not accepting records")
+			}
+			if err = conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if s.version != tc.version {
+				t.Fatalf("unexpected schema %d", s.version)
+			}
+			if err = q.close(); err != nil {
+				t.Fatal(err)
+			}
+			q = testSpool(t, q.dir, k)
+			q.space = s.space
+			if err = q.ship(ctx, s, false); err != nil {
+				t.Fatal(err)
+			}
+			if q.pending != 0 || s.space.blocked.Load() {
+				t.Fatal("queue failed to recover")
+			}
+			for _, e := range []event{a, b} {
+				if err = s.Export(ctx, e.Turn, io.Discard); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = s.Verify(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestVerifyRejectsExtraLeafEdges(t *testing.T) {
+	ctx := t.Context()
+	k := testKeys(t)
+	s := testStore(t, k)
+	q := testSpool(t, filepath.Join(t.TempDir(), "queue"), k)
+	testConversation(t, q, "extra")
+	if err := q.ship(ctx, s, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO archive_edges SELECT block_id,block_id FROM archive_blocks WHERE kind=1 LIMIT 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Verify(ctx); !errors.Is(err, errCorrupt) {
+		t.Fatal("leaf accepted an unexpected edge", err)
+	}
+}
+
+func TestStartupUpgradeIsExplicitAndRequiresEmptySpool(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag string
+		pending    bool
+		version    int
+	}{{"ordinary", "", false, 1}, {"requested", "1", false, 2}, {"recovery", "1", true, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			for name, value := range map[string]string{
+				"DOMAIN_KEY": strings.Repeat("12", 32), "KEYS": "1=" + strings.Repeat("34", 32),
+				"MODE": "record", "STREAM_POLICY": "buffered", "SPOOL_MIB": "64", "MAX_MIB": "256",
+				"MIN_FREE_MIB": "1024", "EXCLUDE_SESSIONS": "", "MIGRATE_ON_START": tc.flag,
+			} {
+				t.Setenv("STANDIN_ARCHIVE_"+name, value)
+			}
+			k, err := readKeys()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := legacyStore(t, k)
+			dir := filepath.Dir(s.path)
+			t.Setenv("STANDIN_ARCHIVE_DIR", dir)
+			t.Setenv("STANDIN_ARCHIVE_PAUSE_FILE", filepath.Join(dir, "pause"))
+			t.Setenv("STANDIN_ARCHIVE_CLIENTS", k.identifier("client", TestPrincipal))
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pending {
+				q := testSpool(t, filepath.Join(dir, "spool"), k)
+				testConversation(t, q, "pending")
+				if err = q.close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, err := StartFromEnv(ctx)
+			if err != nil || r == nil {
+				t.Fatal("startup", err)
+			}
+			defer r.Close()
+			turn, err := r.Begin(FixtureRequest(ctx, r), "/v1/responses", "http", []byte(`{"input":"test"}`))
+			if err != nil || turn == nil {
+				t.Fatal("new turn unavailable", err)
+			}
+			turn.Finish(200, false)
+			// A successful commit is the barrier after the one-time upgrade.
+			for {
+				var version int
+				var done bool
+				err = r.store.db.QueryRowContext(ctx, `SELECT version,EXISTS(SELECT 1 FROM archive_turns WHERE id=? AND state='completed') FROM archive_state`, turn.id).Scan(&version, &done)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if done {
+					if version != tc.version {
+						t.Fatalf("schema %d, wanted %d", version, tc.version)
+					}
+					break
+				}
+			}
+		})
 	}
 }
 
