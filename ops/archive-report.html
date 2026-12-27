@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Conversation archive report</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#192939,#edeff1));--sub:var(--muted-foreground,light-dark(#546776,#adbcca));--line:var(--border,light-dark(#dae1e8,#434954));--bar:var(--chart-1,light-dark(#027c75,#58cfc1));--track:var(--secondary,light-dark(#edf2f6,#292f36))}
+body{max-width:1060px;margin:12px auto;color:var(--ink);font:14px/1.5 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+header,.heading,.metric{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+#facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:12px;padding:14px 0;border-block:1px solid var(--line);margin:12px 0 18px}
+strong{font-size:21px;letter-spacing:-.5px;display:block;font-weight:650}
+h2{font-size:16px;margin:0}small,p,th{color:var(--sub);font-size:12px}
+select{border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit;padding:5px 8px;font:inherit;font-size:13px}
+option{background:var(--background,Canvas)}
+#chart{margin:12px 0 18px;max-height:340px;overflow:auto}
+.row{display:grid;grid-template-columns:minmax(84px,31%) 1fr minmax(80px,auto);align-items:center;gap:10px;margin:8px 0;font-size:12px}
+.label{overflow-wrap:anywhere}.value{text-align:right}
+.track,.fill{height:11px;border-radius:3px;background:var(--track)}
+.fill{background:var(--bar)}
+.scroll{overflow:auto;max-height:420px}table{border-collapse:collapse;min-width:100%;font-size:12px}
+th,td{white-space:nowrap;text-align:right;border-bottom:1px solid var(--line);padding:8px 6px}
+th:first-child,td:first-child{text-align:left;padding-left:0}th{font-weight:550}p{margin:10px 0}
+@media(max-width:980px){th:nth-child(n+6),td:nth-child(n+6){display:none}}
+@media(max-width:540px){th:nth-child(n+4),td:nth-child(n+4){display:none}.row{gap:5px}.value{min-width:68px}strong{font-size:19px}}
+</style>
+<header><b id="heading"></b><small id="dates"></small></header>
+<div id="facts"></div>
+<div class="heading"><h2 id="dimension"></h2><select id="metric" aria-label="Chart metric"></select></div>
+<div id="chart"></div>
+<div class="scroll"><table id="table"></table></div>
+<p id="health"></p><p id="note"></p>
+<script type="application/json" id="report"><!--REPORT--></script>
+<script>
+const get = id => document.getElementById(id)
+const report = JSON.parse(get('report').textContent)
+const historyReport = report.archive === 'history'
+const rows = report.rows
+const sum = key => rows.some(r => r[key] != null) ? rows.reduce((n,r) => n+(r[key]||0),0) : null
+const number = (n,digits=0) => n == null ? '—' : n.toLocaleString('en-US',{maximumFractionDigits:digits})
+const compact = n => n == null ? '—' : Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n)
+const format = (n,k) => n == null ? '—' : k.endsWith('_pct') ? number(n,2)+'%' : k.endsWith('_ms') ? number(n/1000,2)+' s' : k.endsWith('_usd') ? '$'+number(n,2) : number(n)
+function add(parent,tag,content,cls) {
+  const el=document.createElement(tag)
+  if(content!=null) el.textContent=content
+  if(cls) el.className=cls
+  parent.appendChild(el)
+  return el
+}
+const fields = historyReport ? {threads:'Threads',forks:'Forks',redactions:'Omissions'} :
+ {total_tokens:'Reported tokens',executions:'Executions',cache_read_pct:'Input cache reads',output_tokens:'Output tokens',failures:'Failures',unknown_usage:'Unknown usage'}
+if(report.insights) Object.assign(fields,{p95_ttft_ms:'P95 first token',p95_latency_ms:'P95 latency',estimated_usd:'Estimated USD'})
+const start=report.start.slice(0,16).replace('T',' '), end=report.end.slice(0,16).replace('T',' ')
+get('dates').textContent = (historyReport && start.startsWith('1970') ? 'Through ' : start+' – ')+end+' · Oslo'
+get('heading').textContent=historyReport?'Imported T3 history':'Live archive'
+get('dimension').textContent=historyReport?'Thread creation month':report.by==='all'?'All executions':'By '+report.by
+const stats=historyReport?[['Threads',number(sum('threads'))],['Forks',number(sum('forks'))]]:
+ [['Turns',number(report.turns.turns)],['Known sessions',number(report.turns.known_sessions)],['Reported tokens',compact(sum('total_tokens'))],['Unknown usage',number(sum('unknown_usage'))]]
+stats.push(['Archive size',number(report.storage.directory_bytes/1048576,1)+' MiB'])
+for (const [key,value] of stats) {
+  const cell=add(get('facts'),'div')
+  add(cell,'small',key)
+  add(cell,'strong',value)
+}
+for (const [key,label] of Object.entries(fields)){
+  add(get('metric'),'option',label).value=key
+}
+function show(){
+  const chart=get('chart'), key=get('metric').value
+  const columns=[key,...Object.keys(fields).filter(k=>k!==key)]
+  get('table').replaceChildren()
+  const header=add(add(get('table'),'thead'),'tr')
+  add(header,'th',report.by[0].toUpperCase()+report.by.slice(1))
+  for(const k of columns) add(header,'th',fields[k])
+  const table=add(get('table'),'tbody')
+  chart.replaceChildren()
+  const max=key.endsWith('_pct')?100:rows.reduce((m,r)=>Math.max(m,r[key]||0),1)
+  if(!rows.length) add(chart,'p','No rows in this period.')
+  for(const r of rows){
+    const tr=add(table,'tr')
+    add(tr,'td',r.bucket_name)
+    for(const k of columns) add(tr,'td',format(r[k],k))
+    const row=add(chart,'div',null,'row')
+    add(row,'span',r.bucket_name,'label')
+    const bar=add(add(row,'div',null,'track'),'div',null,'fill')
+    bar.style.width=Math.min(100,(r[key]||0)*100/max)+'%'
+    add(row,'span',format(r[key],key),'value')
+  }
+}
+get('metric').onchange=show
+show()
+if(historyReport){
+  get('note').textContent='Each imported thread counts once, including forks. Historical messages have no provider token or price reports.'
+} else {
+  const t=report.turns, parts=[number(t.in_progress)+' open turns',number(t.with_gaps)+' turns with gaps',number(t.cancelled)+' cancellations',number(t.closed_without_execution)+' closed without a recorded execution']
+  if(report.insights && rows.length) parts.push(number(sum('matched'))+' of '+number(sum('executions'))+' executions matched once in Insights',number(sum('token_mismatches'))+' token mismatches',number(sum('priced'))+' priced')
+  get('health').textContent=parts.join(' · ')
+  get('note').textContent=(report.reuse ? 'Across the latest '+number(report.reuse.sampled_inputs)+' sampled inputs, shared text accounted for '+format(report.reuse.reuse_pct,'reuse_pct')+' of referenced text bytes. ' : '')+'Cache reads measure provider caching. Reasoning is included in output. '+(report.insights?'Prices are estimates and can differ from your bill. ':'')+'Storage covers the entire archive.'
+}
+</script>
+</html>

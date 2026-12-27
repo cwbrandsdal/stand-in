@@ -33,6 +33,11 @@ encrypted content files, capacity limits, recovery and deletion. Recording is of
 default. It uses the same VM as the hub and remains separate from Insights.
 The [T3 import instructions](conversation-archive.md#importing-regular-t3-code-conversations)
 cover offline history import and verification without enabling live recording.
+Use the [read-only reports](conversation-archive.md#reports-and-queries-from-proart)
+for workload, usage, latency, cache, storage reuse and recording health.
+Run `./ops/Get-ArchiveReport.ps1 -By Model -ReuseSample 100` from ProArt.
+The [pack index upgrade](conversation-archive.md#upgrading-the-pack-index)
+is an explicit offline operation for older stores.
 
 ## Read-only checks from ProArt
 

@@ -257,6 +257,112 @@ the matching keyring. Apply `restore-deletions` before allowing reads. Run
 `compact`, `verify` and authorized sample replays. Never mix a newer spool
 with an older database or a directory from a different archive.
 
+## Reports and queries from ProArt
+
+Use [Get-ArchiveReport.ps1](Get-ArchiveReport.ps1) from a PowerShell 7.2+
+terminal at the stand-in root. It checks the Luna SSH host, operator and
+service settings and runs [archive_report.py](archive_report.py) over stdin
+as the service account. No credentials from the archive, new service, Python
+installation on the workstation or listener are needed. Both SQLite layouts
+are supported. Only aggregate data returns. Reports contain operational
+metadata and should be kept private, outside the repo.
+
+```powershell
+# The last 24 hours. Use the returned object from other scripts too.
+$r = ./ops/Get-ArchiveReport.ps1 -By Model -ReuseSample 100
+$r.turns
+$r.rows | Sort-Object total_tokens -Descending |
+    Format-Table bucket_name, executions, total_tokens, cache_read_pct, p95_ttft_ms, failure_pct
+$r.reuse
+$r.storage
+
+# Fixed start inclusive and end exclusive. Include UTC offsets.
+$hours = ./ops/Get-ArchiveReport.ps1 -By Hour -From '2026-12-27T14:00:00+01:00' -Until '2026-12-27T20:00:00+01:00'
+$hours.rows | Where-Object { $_.failures -gt 0 -or $_.matched -ne $_.executions }
+$hours.rows | Export-Csv (Join-Path $env:TEMP 'stand-in-hourly.csv') -NoTypeInformation
+
+# Save a self-contained interactive chart, or feed JSON into a reporting tool.
+./ops/Get-ArchiveReport.ps1 -By Day -Days 7 -Html |
+    Set-Content (Join-Path $env:TEMP 'stand-in-week.html') -Encoding utf8
+./ops/Get-ArchiveReport.ps1 -By All -Days 7 -Json
+
+# Compare provider caching to archive sharing, and monitor new tiny blocks.
+$baseline = (./ops/Get-ArchiveReport.ps1 -ArchiveOnly).storage.last_block
+# Run after more traffic. A block number is a local watermark, not a date.
+(./ops/Get-ArchiveReport.ps1 -By Provider -AfterBlock $baseline -ReuseSample 200).storage
+
+# Historical snapshots grouped by creation month. No billing or Insights join.
+(./ops/Get-ArchiveReport.ps1 -History).rows
+```
+
+Choose `-By Model`, `Provider`, `Transport`, `Outcome`, `Day`, `Hour` or
+`All`. Use `-ArchiveOnly` to skip Insights. Time groups use Europe/Oslo,
+with offsets for repeated hours. Empty periods have no rows. The default
+live interval is a rolling day. Use up to 31 days per call. Historical
+reports default to all imported threads. For regular use select completed
+intervals and allow a few minutes for the two asynchronous writers to settle.
+
+- **Workload.** A turn is one client interaction, including cancellations.
+  Count known sessions independently. A session may span intervals and some
+  requests lack a session. Turns use start time. Executions use provider
+  request time. A turn may have zero or multiple executions and cross an
+  interval boundary. Do not sum per-hour distinct sessions or average rates.
+  Use `-By All` for the weighted total or the overall percentile.
+- **Usage.** Sum reported totals once per execution. Reasoning is already
+  included in output for providers that report it as a subset. Unknown usage
+  counts separately. An all-unknown group has null tokens. Cache percentage
+  is cache-read input divided by input, independent of archive deduplication.
+  Check the unknown and incomplete counts alongside totals.
+- **Reliability and cost.** Failed or truncated attempts contribute to
+  failure rates. The time-bounded join matches execution UUIDs to Insights
+  request IDs. Only unique matches contribute latency and estimated USD.
+  Check `matched`, `ambiguous`, `token_mismatches` and `priced` before using
+  estimates. Unmatched rows may reflect lag or different retention. This
+  join cannot prove that every Insights request was recorded. Prices are
+  modeled equivalents and may differ from subscription charges. P95 uses
+  positive durations for completed attempts, with streaming only for
+  first-token measurements. Small samples are unstable.
+- **Storage.** File bytes are a current whole-directory sample, independent
+  of the report interval. Journal and WAL sizes fluctuate. Compare snapshots
+  across representative days. `-AfterBlock 0` scans all blocks. Prefer a
+  recent watermark to count newly stored text leaves up to 32 bytes. Reset
+  it after compaction or restoration because row IDs may be reused.
+  `-ReuseSample 1..500` follows recent incoming request roots through
+  `archive_edges`. Each distinct text leaf counts once per sampled input.
+  Reuse is one minus distinct divided by referenced text bytes. This excludes
+  inline fields, response bodies, attachments, encryption and index costs.
+  The sample depends on the mix of clients and sessions.
+- **Boundaries.** The reader opens databases with `mode=ro` and
+  `query_only`, uses bounded caches, and stops expensive queries. Narrow
+  the window or sample if a report hits its time, graph or memory limit.
+  No raw requests, session IDs or transcripts are returned. The existing
+  Insights SQL console remains limited to its own database. For topic,
+  tool or quality analysis, select an authorized set of turns privately,
+  use audited `export` inside a protected process, count only the intended
+  view, and keep only approved aggregates. Avoid counting earlier messages
+  each time a client resends a history. No persistent plaintext search
+  index or automatic external summarization is enabled.
+
+For custom analysis on an authorized read-only SQLite connection, bind
+`:start` and `:end` as UTC microseconds. This query shows how many turns had
+multiple executions and the associated reported tokens by transport. It
+attributes attempts to their turn's start time, including later retries.
+
+```sql
+WITH per_turn AS (
+  SELECT t.turn_id, t.transport, count(e.execution_id) AS attempts,
+         sum(e.total_tokens) AS tokens
+  FROM archive_turns t LEFT JOIN archive_executions e USING(turn_id)
+  WHERE t.started_us >= :start AND t.started_us < :end AND t.transport <> 'import'
+  GROUP BY t.turn_id
+)
+SELECT transport, count(*) AS turns, count(*) FILTER (WHERE attempts > 1) AS multiple,
+       sum(tokens) FILTER (WHERE attempts > 1) AS tokens_on_multiple
+FROM per_turn GROUP BY transport;
+```
+
+Run `python -B ops/test_archive_report.py` against synthetic databases.
+
 ## Upgrading the pack index
 
 New stores use SQL schema 2. The proxy and admin CLI read and write schema 1
