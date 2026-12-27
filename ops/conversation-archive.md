@@ -32,6 +32,13 @@ references the same business payload and has one usage report.
 - The recorder joins supported stream deltas by response and output location,
   then screens the combined text for secrets. It stores each event's slice of
   the text and compresses the event structure in pages of up to 256 events.
+  This includes Responses, Claude, chat reasoning and refusal, Interactions
+  text and arguments, and native and wrapped Gemini candidates, including
+  streamed string arguments. Grouping depends on the provider's position
+  and call identifiers. It cannot detect every split across unrelated fields.
+  After screening, short fields up to 32 bytes (including stream padding)
+  fit in the encrypted event page. Longer text, joined deltas, attachments,
+  ordinary messages and historical snapshots retain block sharing.
   Redaction markers distinguish omissions from empty text. Content replay
   preserves JSON values, array order, meaningful text whitespace and Unicode.
   JSON spacing, object member order, base64 line wrapping, HTTP framing and
@@ -214,6 +221,7 @@ Timestamps ending in `_us` are Unix microseconds.
 | `export TURN_UUID` | Replays the selected turn in order after verifying identities and authenticated frames. |
 | `drain` | With the recorder stopped, recovers open turns and commits the remaining queue. |
 | `verify` | Checks SQLite structure, ordering, event authentication, graph edges, pack digests and frame authentication. |
+| `migrate` | Upgrades the pack index from schema 1 to 2 in one offline transaction. See the backup and rollback steps below. |
 | `import-t3` | Imports one regular historical thread per line from standard input under the offline writer lock. |
 | `check-t3` | Replays and checks historical snapshots against the same input, returning only aggregate counts. |
 | `delete SESSION_DIGEST` | Deletes matching turn metadata and records deletion markers atomically. |
@@ -223,7 +231,7 @@ Timestamps ending in `_us` are Unix microseconds.
 | `restore-deletions` | Reads the deletion journal from standard input and removes matching restored turns. |
 | `compact` | Invalidates the drained queue's deduplication hints, verifies data, drops unreachable blocks and rewrites affected or old-key packs. |
 
-Stop recording and run `drain` before verification, deletion, restoration
+Stop recording and run `drain` before migration, verification, deletion, restoration
 or compaction. Those operations lock the spool. Stop the recorder even if
 the pause file exists. A paused recorder can still have work in progress.
 Deletion breaks the turn's references immediately. Other authorized turns can
@@ -248,6 +256,42 @@ deletion journal separately. To restore, use an empty private directory and
 the matching keyring. Apply `restore-deletions` before allowing reads. Run
 `compact`, `verify` and authorized sample replays. Never mix a newer spool
 with an older database or a directory from a different archive.
+
+## Upgrading the pack index
+
+New stores use SQL schema 2. The proxy and admin CLI read and write schema 1
+until an explicit upgrade. Neither a restart nor another `init` converts an
+existing store. The schema version is separate from the authenticated content
+format. Each block and its location index now store a small integer. The
+`archive_packs` table maps that integer to the existing UUID filename.
+Block IDs, encryption, references, import identities and packs stay unchanged.
+Stream packing benefits new recordings only. Migration does not repack old
+events or remove previously stored fields.
+
+1. Schedule an approved maintenance interval. Stop the writer and close other
+   readers. Run `drain`, check for no open turns, then take and verify the
+   complete offline backup described above. Keep both previous executables.
+   Verify the archive with the matching keys. Allow extra disk space for the
+   backup, temporary files, index, WAL and any subsequent vacuum. The command
+   checks for twice the database size plus 16 MiB of headroom in addition to
+   the configured reserve.
+2. Run `stand-in-archive migrate` from the new release with the same directory
+   and keys. The command uses the bundled SQLite, holds the journal lock and
+   rejects undrained work. It checks integrity and foreign keys before and
+   after, compares every block's mapped filename, and audits the conversion.
+   Rerunning against schema 2 is a no-op.
+3. SQLite reuses free pages. To reclaim physical space immediately, with the
+   writer still stopped and enough room for a second database and WAL, run
+   SQLite `VACUUM` on this database as its owner. This is a separate operation
+   after commit. Recheck `SELECT version FROM archive_state`, run `verify`,
+   compare counts, token totals and pack bytes to the backup, and check a
+   protected audited replay. Start the matching proxy and verify recording.
+4. If interrupted, check the committed schema before restarting. Before new
+   traffic, restore the complete drained backup with the old binaries if
+   needed. The previous schema-1-only proxy cannot open schema 2. After any
+   new traffic preserve the newer store and spool together and use a
+   schema-2-compatible release for recovery. Restoring the old snapshot
+   alone would lose those turns. Never mix the live and historical stores.
 
 ## Importing regular T3 Code conversations
 

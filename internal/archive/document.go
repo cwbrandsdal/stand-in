@@ -32,10 +32,11 @@ const (
 )
 
 type recipe struct {
-	refs   []ID
-	index  map[ID]int
-	data   []byte
-	slices map[int]span
+	refs       []ID
+	index      map[ID]int
+	data       []byte
+	slices     map[int]span
+	streamPage bool
 }
 
 func (r *recipe) field(s string) {
@@ -211,9 +212,11 @@ func (b *builder) value(r *recipe, name string, v ojson.Result, depth int) {
 			b.redact(r, "sensitive text")
 			return
 		}
-		// Keep short, high-cardinality import metadata in the encrypted
-		// message recipe. Text and titles retain normal block sharing.
-		if b.history && name != "text" && name != "title" && len(v.Str) <= 128 {
+		// A digest alone costs 32 bytes. Keep short per-event fields (e.g.
+		// obfuscation) inside the compressed page after screening and joining
+		// deltas. Leave ordinary messages and historical identities unchanged.
+		if (r.streamPage && len(v.Str) <= 32) ||
+			(b.history && name != "text" && name != "title" && len(v.Str) <= 128) {
 			r.data = append(r.data, stringTag)
 			r.field(v.Str)
 			return

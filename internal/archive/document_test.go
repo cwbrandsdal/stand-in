@@ -317,6 +317,110 @@ func TestStreamPagesAndOmissions(t *testing.T) {
 	}
 }
 
+func TestStreamMetadataPages(t *testing.T) {
+	b := newBuilder(testKeys(t))
+	frames := make([][]byte, 1024)
+	for i := range frames {
+		frames[i] = []byte(fmt.Sprintf(`{"type":"response.output_text.delta","delta":"雪","obfuscation":"%013x","other":"%032x","sequence_number":%d}`, i, i, i))
+	}
+	got := replay(t, b, b.stream(frames))
+	assertJSON(t, append(append([]byte{'['}, bytes.Join(frames, []byte(","))...), ']'), got)
+	// One joined text block, four event pages and their parent.
+	if len(b.added) != 6 || countPayload(b.added, textBlock, strings.Repeat("雪", len(frames))) != 1 {
+		t.Fatalf("unexpected blocks for %d events: %d", len(frames), len(b.added))
+	}
+
+	b = newBuilder(testKeys(t))
+	long := strings.Repeat("a", 33)
+	got = replay(t, b, b.stream([][]byte{
+		[]byte(fmt.Sprintf(`{"other":%q,"audio":"QUJDRA==","obfuscation":"password=never-save","token":"never-save"}`, long)),
+	}))
+	if b.redactions != 2 || bytes.Contains(got, []byte("never-save")) || countPayload(b.added, textBlock, long) != 1 || countPayload(b.added, mediaBlock, "ABCD") != 1 {
+		t.Fatalf("screening, size boundary or attachment changed: %s", got)
+	}
+	for _, raw := range b.added {
+		if bytes.Contains(raw, []byte("never-save")) {
+			t.Fatal("unsafe short field stored")
+		}
+	}
+}
+
+func TestStreamProviderLanes(t *testing.T) {
+	for name, template := range map[string]string{
+		"wrapped":   `{"response":{"responseId":"r","candidates":[{"index":2,"content":{"parts":[{"text":%q}]}}]}}`,
+		"thought":   `{"candidates":[{"content":{"parts":[{"thought":true,"text":%q}]}}]}`,
+		"step":      `{"event_type":"step.delta","index":2,"delta":{"type":"text","text":%q}}`,
+		"summary":   `{"event_type":"step.delta","index":2,"delta":{"type":"thought_summary","content":{"type":"text","text":%q}}}`,
+		"arguments": `{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":%q}}`,
+		"content":   `{"type":"content.delta","step_index":2,"content_index":0,"delta":{"text":%q}}`,
+		"refusal":   `{"choices":[{"index":2,"delta":{"refusal":%q}}]}`,
+		"reasoning": `{"choices":[{"index":2,"delta":{"reasoning":%q}}]}`,
+		"partial":   `{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":%q}]}}]}}]}}`,
+		"snake":     `{"candidates":[{"content":{"parts":[{"function_call":{"partial_args":[{"json_path":"$.q","string_value":%q}]}}]}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			makeFrames := func(a, z string) [][]byte {
+				return [][]byte{[]byte(fmt.Sprintf(template, a)), []byte(fmt.Sprintf(template, z))}
+			}
+			b := newBuilder(testKeys(t))
+			frames := makeFrames("hello ", "world")
+			got := replay(t, b, b.stream(frames))
+			assertJSON(t, append(append([]byte{'['}, bytes.Join(frames, []byte(","))...), ']'), got)
+			if countPayload(b.added, textBlock, "hello world") != 1 {
+				t.Fatal("unjoined text")
+			}
+			b = newBuilder(testKeys(t))
+			got = replay(t, b, b.stream(makeFrames("passwo", "rd=never-save")))
+			if b.redactions != 2 || bytes.Contains(got, []byte("never-save")) {
+				t.Fatalf("unsafe split text: %s", got)
+			}
+			for _, raw := range b.added {
+				if bytes.Contains(raw, []byte("never-save")) {
+					t.Fatal("split secret stored")
+				}
+			}
+		})
+	}
+}
+
+func TestStreamParallelProviderLanes(t *testing.T) {
+	frames := [][]byte{
+		[]byte(`{"response":{"responseId":"r","candidates":[{"content":{"parts":[{"text":"passwo","thought":true}]}}]}}`),
+		[]byte(`{"response":{"responseId":"s","candidates":[{"content":{"parts":[{"text":"other","thought":true}]}}]}}`),
+		[]byte(`{"response":{"responseId":"r","candidates":[{"content":{"parts":[{"text":"safe"}]}}]}}`),
+		[]byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"rd=never-save","thought":true}]}}]}}`),
+		[]byte(`{"event_type":"step.delta","index":0,"delta":{"arguments":"Bearer "}}`),
+		[]byte(`{"event_type":"step.delta","index":1,"delta":{"arguments":"second"}}`),
+		[]byte(`{"event_type":"step.delta","index":0,"delta":{"arguments":"never-save"}}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-A","partialArgs":[{"jsonPath":"$.q","stringValue":"passwo","willContinue":true}],"willContinue":true}}]}}]}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.other","stringValue":"third"},{"jsonPath":"$.q","stringValue":"rd=never-save"},{"jsonPath":"$.password","stringValue":"never-save"}],"willContinue":false}}]}}]}`),
+	}
+	b := newBuilder(testKeys(t))
+	got := replay(t, b, b.stream(frames))
+	if b.redactions != 7 || bytes.Contains(got, []byte("never-save")) {
+		t.Fatalf("redactions=%d, %s", b.redactions, got)
+	}
+	for _, want := range []string{"safe", "other", "second", "third"} {
+		if countPayload(b.added, textBlock, want) != 1 {
+			t.Fatalf("merged %s into a parallel response", want)
+		}
+	}
+}
+
+func TestStreamPartialCallIDs(t *testing.T) {
+	b := newBuilder(testKeys(t))
+	frames := [][]byte{
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"passwo"}],"willContinue":true}}]}}]}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"first","partialArgs":[{"jsonPath":"$.q","stringValue":"rd="}],"willContinue":true}}]}}]}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"second","partialArgs":[{"jsonPath":"$.q","stringValue":"safe"}],"willContinue":true}}]}}]}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"second","partialArgs":[{"jsonPath":"$.q","stringValue":" text"}],"willContinue":false}},{"functionCall":{"id":"first","partialArgs":[{"jsonPath":"$.q","stringValue":"never-save"}],"willContinue":false}}]}}]}`),
+	}
+	got := replay(t, b, b.stream(frames))
+	if b.redactions != 3 || bytes.Contains(got, []byte("never-save")) || countPayload(b.added, textBlock, "safe text") != 1 {
+		t.Fatalf("late or interleaved tool ID: %s", got)
+	}
+}
+
 func TestMemoValidatesActualBytes(t *testing.T) {
 	r := Fixture(t)
 	history := syntheticHistory(512)
