@@ -72,7 +72,7 @@ func (s *Store) Export(ctx context.Context, turn string, out io.Writer) error {
 				if err = root.UnmarshalText([]byte(e.Root)); err != nil {
 					return err
 				}
-				if data, err = readDocument(ctx, tx, r, root); err != nil {
+				if data, err = s.readDocument(ctx, tx, r, root); err != nil {
 					return err
 				}
 			}
@@ -102,11 +102,11 @@ func (s *Store) readEvent(id string, frame, digest []byte) (event, error) {
 	return e, nil
 }
 
-func readDocument(ctx context.Context, tx *sql.Tx, r *packReader, root ID) ([]byte, error) {
+func (s *Store) readDocument(ctx context.Context, tx *sql.Tx, r *packReader, root ID) ([]byte, error) {
 	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE needed(id) AS (
         SELECT block_id FROM archive_blocks WHERE digest=? UNION
         SELECT child FROM archive_edges JOIN needed ON parent=id LIMIT ?
-    ) SELECT digest,pack,pos,frame_bytes,plain_bytes FROM archive_blocks JOIN needed ON block_id=id ORDER BY pack,pos`, root[:], maxBlocks+1)
+    ) SELECT digest,pack,pos,frame_bytes,plain_bytes FROM `+s.locations()+` JOIN needed ON block_id=id ORDER BY pack,pos`, root[:], maxBlocks+1)
 	if err != nil {
 		return nil, err
 	}
@@ -229,24 +229,31 @@ func (s *Store) RestoreDeletions(ctx context.Context, in io.Reader) error {
 	})
 }
 
-func (s *Store) Verify(ctx context.Context) error {
-	return s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		var check string
-		if err = tx.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
-			return err
-		}
-		if check != "ok" {
-			return errCorrupt
-		}
-		var invalid bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+func checkMetadata(ctx context.Context, tx *sql.Tx) error {
+	var check string
+	if err := tx.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
+		return err
+	}
+	if check != "ok" {
+		return errCorrupt
+	}
+	var invalid bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
             OR EXISTS(SELECT 1 FROM archive_edges e LEFT JOIN archive_blocks b ON b.block_id=e.child WHERE b.block_id IS NULL)
             OR EXISTS(SELECT 1 FROM archive_turns t LEFT JOIN archive_events e USING(turn_id)
                 GROUP BY t.turn_id HAVING count(e.id)<>t.last_seq OR max(e.seq)<>t.last_seq)`).Scan(&invalid); err != nil {
+		return err
+	}
+	if invalid {
+		return errCorrupt
+	}
+	return nil
+}
+
+func (s *Store) Verify(ctx context.Context) error {
+	return s.transaction(ctx, func(tx *sql.Tx) (err error) {
+		if err = checkMetadata(ctx, tx); err != nil {
 			return err
-		}
-		if invalid {
-			return errCorrupt
 		}
 		events, err := tx.QueryContext(ctx, `SELECT e.id,e.meta,b.digest,t.id,e.seq FROM archive_events e JOIN archive_turns t USING(turn_id)
             LEFT JOIN archive_blocks b ON b.block_id=e.root`)
@@ -271,7 +278,7 @@ func (s *Store) Verify(ctx context.Context) error {
 		}
 		r := s.reader()
 		defer func() { err = errors.Join(err, r.close()) }()
-		rows, err := tx.QueryContext(ctx, "SELECT block_id,digest,pack,pos,frame_bytes,plain_bytes FROM archive_blocks ORDER BY pack,pos")
+		rows, err := tx.QueryContext(ctx, "SELECT block_id,digest,pack,pos,frame_bytes,plain_bytes FROM "+s.locations()+" ORDER BY "+s.packColumn()+",pos")
 		if err != nil {
 			return err
 		}
@@ -357,7 +364,7 @@ func (s *Store) Compact(ctx context.Context, grace time.Duration) error {
 	}); err != nil {
 		return err
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT pack,sum(frame_bytes),min(key_version),max(key_version) FROM archive_blocks GROUP BY pack")
+	rows, err := s.db.QueryContext(ctx, "SELECT pack,sum(frame_bytes),min(key_version),max(key_version) FROM "+s.locations()+" GROUP BY "+s.packColumn())
 	if err != nil {
 		return err
 	}
@@ -458,7 +465,7 @@ func (s *Store) movePack(ctx context.Context, name string) error {
 		}
 		r := s.reader()
 		defer func() { err = errors.Join(err, r.close(), w.close()) }()
-		rows, err := tx.QueryContext(ctx, "SELECT block_id,digest,pos,frame_bytes,plain_bytes FROM archive_blocks WHERE pack=? ORDER BY pos", name)
+		rows, err := tx.QueryContext(ctx, "SELECT block_id,digest,pos,frame_bytes,plain_bytes FROM "+s.locations()+" WHERE pack=? ORDER BY pos", name)
 		if err != nil {
 			return err
 		}
@@ -494,13 +501,17 @@ func (s *Store) movePack(ctx context.Context, name string) error {
 		if err = w.close(); err != nil {
 			return err
 		}
-		stmt, err := tx.PrepareContext(ctx, "UPDATE archive_blocks SET pack=?,pos=?,frame_bytes=?,key_version=? WHERE block_id=?")
+		stmt, err := tx.PrepareContext(ctx, "UPDATE archive_blocks SET "+s.packColumn()+"=?,pos=?,frame_bytes=?,key_version=? WHERE block_id=?")
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
 		for _, u := range updates {
-			if _, err = stmt.ExecContext(ctx, u.loc.pack, u.loc.offset, u.loc.size, s.keys.current, u.key); err != nil {
+			ref, errRef := s.packRef(ctx, tx, w, u.loc.pack)
+			if errRef != nil {
+				return errRef
+			}
+			if _, err = stmt.ExecContext(ctx, ref, u.loc.offset, u.loc.size, s.keys.current, u.key); err != nil {
 				return err
 			}
 		}
@@ -516,7 +527,14 @@ func (s *Store) reap(ctx context.Context, before time.Time) error {
 		if _, err := s.writer(ctx, tx); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, "SELECT DISTINCT pack FROM archive_blocks")
+		query := "SELECT DISTINCT pack FROM archive_blocks"
+		if s.version == schemaVersion {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM archive_packs WHERE NOT EXISTS (SELECT 1 FROM archive_blocks WHERE archive_blocks.pack_id=archive_packs.pack_id)"); err != nil {
+				return err
+			}
+			query = "SELECT pack FROM archive_packs"
+		}
+		rows, err := tx.QueryContext(ctx, query)
 		if err != nil {
 			return err
 		}

@@ -268,7 +268,7 @@ func (s *Store) importT3(ctx context.Context, t *t3Snapshot, check bool, report 
 func (s *Store) compareT3(ctx context.Context, tx *sql.Tx, oldRoot ID, b *builder, root ID, source *t3Snapshot, check bool) (err error) {
 	r := s.reader()
 	defer func() { err = errors.Join(err, r.close()) }()
-	prior, err := readDocument(ctx, tx, r, oldRoot)
+	prior, err := s.readDocument(ctx, tx, r, oldRoot)
 	if err != nil {
 		return err
 	}

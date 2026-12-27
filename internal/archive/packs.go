@@ -24,13 +24,15 @@ type location struct {
 // packs are append-only. The database stores the last committed boundary.
 // Readers never follow a reference beyond a completed, synced append.
 type packWriter struct {
-	dir   string
-	keys  *Keys
-	name  string
-	size  int64
-	file  *os.File
-	buf   *bufio.Writer
-	fresh bool
+	dir      string
+	keys     *Keys
+	name     string
+	size     int64
+	file     *os.File
+	buf      *bufio.Writer
+	fresh    bool
+	resolved string
+	packID   int64
 }
 
 func syncDirectory(dir string) error {

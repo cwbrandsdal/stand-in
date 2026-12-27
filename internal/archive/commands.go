@@ -83,6 +83,7 @@ const Help = `stand-in-archive <command>
   stats                      aggregate counts and sizes for this database
   recent                     list the latest 50 turn IDs and metadata
   verify                     check all pack frames and references offline
+  migrate                    upgrade the SQLite pack index offline after backup
   import-t3                  import regular T3 thread snapshots from JSONL
   check-t3                   replay and compare snapshots from JSONL
   export TURN_UUID           audited JSONL replay to standard output
@@ -106,7 +107,7 @@ func Command(ctx context.Context, args []string, in io.Reader, out io.Writer) (e
 		if len(args) != 2 {
 			return errInvalid
 		}
-	case "init", "stats", "recent", "verify", "tombstones", "restore-deletions", "compact", "drain", "import-t3", "check-t3":
+	case "init", "stats", "recent", "verify", "migrate", "tombstones", "restore-deletions", "compact", "drain", "import-t3", "check-t3":
 		if len(args) != 1 {
 			return errInvalid
 		}
@@ -131,7 +132,7 @@ func Command(ctx context.Context, args []string, in io.Reader, out io.Writer) (e
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
 	switch name {
-	case "verify", "drain", "delete", "delete-turn", "expire", "restore-deletions", "compact", "import-t3", "check-t3":
+	case "verify", "migrate", "drain", "delete", "delete-turn", "expire", "restore-deletions", "compact", "import-t3", "check-t3":
 		q, errSpool := spoolFromEnv(keys)
 		if errSpool != nil {
 			return errSpool
@@ -158,6 +159,8 @@ func Command(ctx context.Context, args []string, in io.Reader, out io.Writer) (e
 		return store.Recent(ctx, out)
 	case "verify":
 		return store.Verify(ctx)
+	case "migrate":
+		return store.migrate(ctx)
 	case "import-t3", "check-t3":
 		return store.t3History(ctx, in, out, name == "check-t3")
 	case "export":

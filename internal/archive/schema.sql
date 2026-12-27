@@ -9,21 +9,25 @@ CREATE TABLE IF NOT EXISTS archive_state (
     pack_size INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS archive_packs (
+    pack_id INTEGER PRIMARY KEY,
+    pack TEXT UNIQUE NOT NULL
+);
 CREATE TABLE IF NOT EXISTS archive_blocks (
     block_id INTEGER PRIMARY KEY,
     digest BLOB UNIQUE NOT NULL CHECK (length(digest)=32),
     kind INTEGER NOT NULL,
-    pack TEXT NOT NULL,
     pos INTEGER NOT NULL,
     frame_bytes INTEGER NOT NULL,
     plain_bytes INTEGER NOT NULL,
-    key_version INTEGER NOT NULL
+    key_version INTEGER NOT NULL,
+    pack_id INTEGER NOT NULL REFERENCES archive_packs(pack_id)
 );
 CREATE TABLE IF NOT EXISTS archive_keys (
     version INTEGER PRIMARY KEY,
     proof BLOB NOT NULL
 );
-CREATE INDEX IF NOT EXISTS archive_blocks_pack ON archive_blocks (pack, pos);
+CREATE INDEX IF NOT EXISTS archive_blocks_pack ON archive_blocks (pack_id, pos);
 
 -- Edges are only for reachability. Order and repeated occurrences are stored
 -- once in the encrypted parent, never expanded into one row per occurrence.

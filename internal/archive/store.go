@@ -20,6 +20,9 @@ import (
 //go:embed schema.sql
 var schema string
 
+// SQL layout only. The authenticated block and journal format is independent.
+const schemaVersion = 2
+
 // Store has a single SQLite writer. Request handlers only append to the
 // encrypted journal. The writer consumes durable groups on a background loop.
 type Store struct {
@@ -28,6 +31,7 @@ type Store struct {
 	dir, path string
 	domain    ID
 	space     *diskBudget
+	version   int
 }
 
 func openStore(ctx context.Context, root string, k *Keys, cacheMiB int64, create bool) (*Store, error) {
@@ -97,8 +101,14 @@ func openStore(ctx context.Context, root string, k *Keys, cacheMiB int64, create
 	s := &Store{db: db, keys: k, path: path, dir: dir, domain: k.digest("store", nil)}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		if create {
-			if _, err := tx.ExecContext(ctx, schema); err != nil {
+			var initialized bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='archive_state')").Scan(&initialized); err != nil {
 				return err
+			}
+			if !initialized {
+				if _, err := tx.ExecContext(ctx, schema); err != nil {
+					return err
+				}
 			}
 			storeID := uuid.NewString()
 			marker := filepath.Join(dir, ".archive-id")
@@ -129,9 +139,12 @@ func openStore(ctx context.Context, root string, k *Keys, cacheMiB int64, create
 			} else {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO archive_state(singleton,version,domain,store_id) VALUES(1,?,?,?)", format, s.domain[:], storeID); err != nil {
+			if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO archive_state(singleton,version,domain,store_id) VALUES(1,?,?,?)", schemaVersion, s.domain[:], storeID); err != nil {
 				return err
 			}
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT version FROM archive_state WHERE singleton=1").Scan(&s.version); err != nil {
+			return err
 		}
 		if _, err := s.writer(ctx, tx); err != nil {
 			return err
@@ -211,7 +224,7 @@ func (s *Store) writer(ctx context.Context, tx *sql.Tx) (*packWriter, error) {
 	if err := tx.QueryRowContext(ctx, "SELECT version,domain,active_pack,pack_size,store_id FROM archive_state WHERE singleton=1").Scan(&version, &domain, &w.name, &w.size, &storeID); err != nil {
 		return nil, err
 	}
-	if version != format || !bytes.Equal(domain, s.domain[:]) {
+	if version != s.version || (version != 1 && version != schemaVersion) || !bytes.Equal(domain, s.domain[:]) {
 		return nil, errors.New("wrong archive domain or schema")
 	}
 	marker, err := os.ReadFile(filepath.Join(s.dir, ".archive-id"))
@@ -234,6 +247,38 @@ func (s *Store) writer(ctx context.Context, tx *sql.Tx) (*packWriter, error) {
 }
 
 func (s *Store) reader() *packReader { return &packReader{dir: s.dir, keys: s.keys} }
+
+func (s *Store) locations() string {
+	if s.version == 1 {
+		return "archive_blocks"
+	}
+	return "archive_blocks JOIN archive_packs USING(pack_id)"
+}
+
+func (s *Store) packColumn() string {
+	if s.version == 1 {
+		return "pack"
+	}
+	return "pack_id"
+}
+
+// Appends and compaction visit packs sequentially. Resolve each UUID only
+// once per pack per transaction, including when a write rotates the file.
+func (s *Store) packRef(ctx context.Context, tx *sql.Tx, w *packWriter, name string) (any, error) {
+	if s.version == 1 {
+		return name, nil
+	}
+	if w.resolved != name {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO archive_packs(pack) VALUES(?) ON CONFLICT(pack) DO NOTHING", name); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT pack_id FROM archive_packs WHERE pack=?", name).Scan(&w.packID); err != nil {
+			return nil, err
+		}
+		w.resolved = name
+	}
+	return w.packID, nil
+}
 
 func (s *Store) ingest(ctx context.Context, frames [][]byte) error {
 	if len(frames) == 0 || len(frames) > 64 {
@@ -361,7 +406,7 @@ func (s *Store) persist(ctx context.Context, tx *sql.Tx, w *packWriter, packets 
 	}
 	reader := s.reader()
 	defer func() { err = errors.Join(err, reader.close(), w.close()) }()
-	lookup, err := tx.PrepareContext(ctx, "SELECT block_id,pack,pos,frame_bytes,plain_bytes FROM archive_blocks WHERE digest=?")
+	lookup, err := tx.PrepareContext(ctx, "SELECT block_id,pack,pos,frame_bytes,plain_bytes FROM "+s.locations()+" WHERE digest=?")
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +439,7 @@ func (s *Store) persist(ctx context.Context, tx *sql.Tx, w *packWriter, packets 
 	if len(all) == 0 {
 		return ids, nil
 	}
-	insert, err := tx.PrepareContext(ctx, "INSERT INTO archive_blocks(digest,kind,pack,pos,frame_bytes,plain_bytes,key_version) VALUES(?,?,?,?,?,?,?)")
+	insert, err := tx.PrepareContext(ctx, "INSERT INTO archive_blocks(digest,kind,"+s.packColumn()+",pos,frame_bytes,plain_bytes,key_version) VALUES(?,?,?,?,?,?,?)")
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +454,11 @@ func (s *Store) persist(ctx context.Context, tx *sql.Tx, w *packWriter, packets 
 		if errWrite != nil {
 			return nil, errWrite
 		}
-		result, errInsert := insert.ExecContext(ctx, id[:], data[0], loc.pack, loc.offset, loc.size, loc.plain, s.keys.current)
+		ref, errRef := s.packRef(ctx, tx, w, loc.pack)
+		if errRef != nil {
+			return nil, errRef
+		}
+		result, errInsert := insert.ExecContext(ctx, id[:], data[0], ref, loc.offset, loc.size, loc.plain, s.keys.current)
 		if errInsert != nil {
 			return nil, errInsert
 		}
