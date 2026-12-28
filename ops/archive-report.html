@@ -108,6 +108,7 @@ if(historyReport){
   if(report.reuse?.reuse_pct!=null) notes.push('Across the latest '+count(report.reuse.sampled_inputs,'sampled input')+', shared text accounted for '+format(report.reuse.reuse_pct,'reuse_pct')+' of referenced text bytes.')
   notes.push('Cache reads measure provider caching. Reasoning is included in output.')
   if(report.insights) notes.push('Prices are estimates and can differ from your bill.')
+  if(report.coverage?.archive_only) notes.push('Insights skips requests with generation disabled, including some WebSocket warm-ups.')
   if(report.coverage?.insights_only) notes.push('Insights can include excluded traffic, earlier requests and requests still being recorded.')
   notes.push('Storage covers the entire archive.')
   get('note').textContent=notes.join(' ')

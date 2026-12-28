@@ -335,7 +335,12 @@ intervals and allow a few minutes for the two asynchronous writers to settle.
   counts all its matches. The two token totals cover each store's full
   window. Check unknown usage and per-match `token_mismatches` too. A
   difference can reflect exclusions, the start of recording, writer lag or
-  different retention. Use turn gap counts to check content omissions even
+  different retention. Insights also [skips generation-disabled
+  requests](../internal/insights/recorder.go), including WebSocket warm-ups
+  with `generate: false`. The archive can still record their reported usage.
+  A small token count alone cannot identify a warm-up. Keep the original
+  totals and investigate unexpected differences through audited replay.
+  Use turn gap counts to check content omissions even
   if all usage matches. Coverage is omitted for history and `-ArchiveOnly`.
 - **Reliability and cost.** Failed or truncated attempts contribute to
   failure rates. Only unique matches contribute latency and estimated USD.
