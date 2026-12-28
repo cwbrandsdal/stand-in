@@ -50,6 +50,28 @@ func TestLogFormatterArchiveCounters(t *testing.T) {
 	}
 }
 
+func TestLogFormatterArchiveMigration(t *testing.T) {
+	entry := log.NewEntry(log.New())
+	entry.Data = log.Fields{"operation": "conversation_archive", "archive_schema": 2}
+	for _, step := range []string{"verify-source", "migrate-index", "reclaim-pages", "verify-result"} {
+		entry.Data["migration_step"] = step
+		line, err := (&LogFormatter{}).Format(entry)
+		if err != nil || !bytes.Contains(line, []byte("migration_step="+step)) || !bytes.Contains(line, []byte("archive_schema=2")) {
+			t.Fatalf("missing archive migration fields for %s: %v", step, err)
+		}
+	}
+	delete(entry.Data, "operation")
+	line, err := (&LogFormatter{}).Format(entry)
+	if err != nil || bytes.Contains(line, []byte("migration_step=")) || bytes.Contains(line, []byte("archive_schema=")) {
+		t.Fatal("migration fields appeared on an unrelated entry", err)
+	}
+	entry.Data = log.Fields{"operation": "conversation_archive", "archive_schema": "private", "migration_step": "verify-source\nprivate"}
+	line, err = (&LogFormatter{}).Format(entry)
+	if err != nil || bytes.Contains(line, []byte("private")) {
+		t.Fatal("unrecognized archive metadata appeared in the log", err)
+	}
+}
+
 func TestLogFormatterPrintsVersionField(t *testing.T) {
 	entry := log.NewEntry(log.New())
 	entry.Time = time.Date(2026, 6, 9, 11, 10, 2, 0, time.Local)

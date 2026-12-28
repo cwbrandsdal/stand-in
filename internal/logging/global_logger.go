@@ -88,6 +88,7 @@ var archiveCounterFields = []string{
 	"unique_text_bytes", "unique_media_bytes", "estimated_pack_bytes",
 	"queue_bytes", "queue_high_water_bytes", "journal_written_bytes", "queue_records",
 	"active_turns", "archive_bytes", "archive_blocked", "archive_skipped", "archive_interrupted", "journal_broken",
+	"archive_schema",
 }
 
 var copilotPlanFieldOrder = []string{
@@ -151,6 +152,10 @@ func (m *LogFormatter) Format(entry *log.Entry) ([]byte, error) {
 				case int, int64, bool:
 					fields = append(fields, fmt.Sprintf("%s=%v", k, v))
 				}
+			}
+			switch step, _ := entry.Data["migration_step"].(string); step {
+			case "verify-source", "migrate-index", "reclaim-pages", "verify-result":
+				fields = append(fields, "migration_step="+step)
 			}
 		}
 		if entry.Data["operation"] == "copilot_plan" {
