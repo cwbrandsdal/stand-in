@@ -437,8 +437,12 @@ schemas. Budget at least three database sizes plus the journal limit and
 For this path start the new proxy once with
 `STANDIN_ARCHIVE_MIGRATE_ON_START=1`. Remove the temporary setting for
 future starts. Only schema 1 with no pending journal work is eligible.
-The writer verifies the source, migrates, vacuums and verifies the result
-before delivering new records. Do not run other maintenance or long
+The writer verifies the source, migrates, vacuums, requests a SQLite
+checkpoint and verifies the result before delivering new records.
+An open reader can delay the checkpoint. A busy checkpoint leaves usable
+WAL space that still counts against the directory limit. Check the actual
+directory and WAL sizes after migration. Never remove the SQLite sidecars
+or encrypted queue files manually. Do not run other maintenance or long
 reports concurrently. New traffic can append to the same bounded encrypted
 journal during these steps. Reports lag until the worker catches up. If the
 journal fills, the normal capacity policy allows traffic to continue and

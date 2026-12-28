@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -190,7 +191,7 @@ func TestUpgradeWhileBuffering(t *testing.T) {
 		name    string
 		version int
 	}{
-		{"success", 2}, {"rollback", 1}, {"low-space", 1},
+		{"success", 2}, {"open-reader", 2}, {"rollback", 1}, {"low-space", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -212,6 +213,25 @@ func TestUpgradeWhileBuffering(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.name == "open-reader" {
+				// A snapshot can prevent truncation without preventing conversion.
+				reader, err := openStore(ctx, filepath.Dir(s.path), k, 4, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				if _, err = reader.db.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+					t.Fatal(err)
+				}
+				defer reader.db.ExecContext(ctx, "ROLLBACK")
+				var version int
+				if err = reader.db.QueryRowContext(ctx, "SELECT version FROM archive_state").Scan(&version); err != nil || version != 1 {
+					t.Fatal("reader did not pin the original database", err)
+				}
+				if _, err = s.db.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// Hold the only SQL connection while new records are encrypted and synced.
 			conn, err := s.db.Conn(ctx)
 			if err != nil {
@@ -230,6 +250,16 @@ func TestUpgradeWhileBuffering(t *testing.T) {
 			<-done
 			if s.version != tc.version {
 				t.Fatalf("unexpected schema %d", s.version)
+			}
+			if tc.name == "success" || tc.name == "open-reader" {
+				wal, err := os.Stat(s.path + "-wal")
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				retained := err == nil && wal.Size() > 0
+				if retained != (tc.name == "open-reader") {
+					t.Fatalf("unexpected WAL retention before journal delivery: %t", retained)
+				}
 			}
 			if err = q.close(); err != nil {
 				t.Fatal(err)

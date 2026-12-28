@@ -99,8 +99,19 @@ func (s *Store) upgradeBeforeDelivery(ctx context.Context, queueLimit int64) {
 			if err := s.space.check(2*size + queueLimit + 16<<20); err != nil {
 				return err
 			}
-			_, err := s.db.ExecContext(ctx, "VACUUM")
-			return err
+			if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
+				return err
+			}
+			// The writer stays open. Otherwise the VACUUM-sized WAL continues
+			// to count against the directory limit until the next shutdown.
+			var busy, frames, checkpointed int
+			if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed); err != nil {
+				return err
+			}
+			if busy != 0 {
+				logger.Warn("archive: migration checkpoint busy, SQLite may retain temporary space")
+			}
+			return nil
 		}},
 		{"verify-result", s.Verify},
 	}
